@@ -608,8 +608,6 @@ class SyncForegroundService : Service() {
 
                 val remainingFileCount = manager.readFileCount()
                 Log.d(TAG, "[SyncDebug] Post-loop readFileCount() returned $remainingFileCount (expected 0 if all ACKs were processed).")
-                manager.syncDone()
-                Log.d(TAG, "[SyncDebug] Sync complete, $fileCount file(s) transferred.")
             } finally {
                 try {
                     manager.disableAudioNotifications()
@@ -617,6 +615,12 @@ class SyncForegroundService : Service() {
                     Log.w(TAG, "disableAudioNotifications error (connection may be dead): $exception")
                 }
             }
+            // SYNC_DONE is the last thing sent: the pendant drops the link as
+            // soon as it processes it, so anything written afterwards (the
+            // notification disable above used to be) would fail on a dead link
+            // and log a warning on every successful sync.
+            manager.syncDone()
+            Log.d(TAG, "[SyncDebug] Sync complete, $fileCount file(s) transferred.")
         } catch (exception: Exception) {
             Log.e(TAG, "[SyncDebug] Sync failed.", exception)
         } finally {
@@ -625,6 +629,14 @@ class SyncForegroundService : Service() {
             } catch (exception: Exception) {
                 Log.w(TAG, "Disconnect error: $exception")
             }
+            // A manager is built per sync, and its constructor registers a
+            // pairing-request broadcast receiver that only close() unregisters;
+            // the library's own cleanup after a disconnect does not. Without
+            // this the app reached Android's limit of 1000 receivers and
+            // crashed after about a thousand syncs. close() also closes the
+            // GATT client, so it is safe when the disconnect above is still
+            // queued behind a cancelled request.
+            manager.close()
             updatePendantStatus(getString(R.string.sync_notification_scanning))
         }
     }

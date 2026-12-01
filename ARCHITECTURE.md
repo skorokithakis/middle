@@ -136,7 +136,17 @@ middle/
    chunk; there is no limit on the total transfer time.
 8. Phone writes `ACK_RECEIVED`; firmware deletes the file from flash.
 9. Repeat for each file.
-10. Phone writes `SYNC_DONE` when all files are done.
+10. Phone writes `SYNC_DONE` as the last thing it sends. After a transfer it
+    turns audio notifications off first; with no files it never turned them on
+    and writes `SYNC_DONE` straight after the file count. The firmware
+    deauthenticates and disconnects the client when it processes an
+    authenticated `SYNC_DONE`; see Firmware device lifecycle for what follows.
+
+The app builds one `PendantBleManager` per sync and calls `close()` on it when
+the sync ends, on every path. The Nordic library registers a pairing-request
+broadcast receiver in the manager's constructor and only `close()` unregisters
+it, so a manager that is only disconnected leaks one receiver per sync until
+Android's limit of 1000 receivers crashes the app.
 
 **Retry**: up to 3 attempts per file, each on the same connection. An attempt
 drops every chunk that arrives before it writes `START_STREAM`, so a chunk still
@@ -585,8 +595,10 @@ Clicks live in RAM only. A finalized count brings BLE up through
 pending, and the phone reads it from the `Click Count` characteristic. An
 unauthenticated read returns 0 without clearing it; an authenticated read
 returns the count and clears it in one atomic exchange so a concurrent finalize
-cannot lose a click. Advertising is never started while a client is connected:
-the connected phone already owns the session. Finalizing therefore refreshes
+cannot lose a click. Advertising is not started while the firmware knows of a
+connected client: that phone already owns the session. (The stack reports a
+connection late, so advertising can still start in that gap; the check
+described below stops it.) Finalizing therefore refreshes
 the 10 s BLE window itself rather than relying on the advertising start, so a
 phone that is already attached still has time to read the count. While a count
 is pending and that window is active neither sleep path runs; the 30 s hard
@@ -614,6 +626,20 @@ already advertising, it starts advertising. None of the connect, disconnect or
 recording paths has to win a race to restart it, and the check never touches
 the sleep timers, so only the initial bring-up extends the window.
 
+The same check stops advertising while a client is connected, because "no
+client and not advertising" does not mean "no link". The NimBLE build in this
+Arduino core has `CONFIG_BT_NIMBLE_ENABLE_CONN_REATTEMPT`: at connection
+complete it clears its advertising state at once, but calls `onConnect()` only
+after the version and feature exchange with the peer, about 50 ms later. In
+that gap the restart fires on a link that is already up. Left running, that
+advertising let the phone start a new session on the same link about once a
+second: Android keeps a link for 4 seconds after the app lets go of it, the
+app's scan found the pendant again within that time, every session pushed the
+hard deadline out, and no disconnect ever reached the firmware, so the pendant
+stayed awake until the battery was empty. The stop costs some tens of
+milliseconds of advertising on a live link, and a second client that connects
+in that time is refused in `onConnect()`.
+
 The one press the interrupt cannot see is the one that woke the pendant: it
 started before `setup()` ran. `setup()` samples the pin once, right after arming
 the interrupt, and only seeds `loop()`'s initial state: a press still down began
@@ -634,9 +660,28 @@ same drain logic.
   → a saved recording or a finalized click starts BLE advertising (10 s window,
     30 s hard deadline)
     → phone connects → sync all pending files → ACK → delete from flash
+      → SYNC_DONE → pendant drops the link
     → no connection → recordings accumulate on flash, clicks are lost on sleep
   → deep sleep
 ```
+
+An authenticated `SYNC_DONE` ends the session: the firmware deauthenticates the
+connection, so a command still queued or arriving on the dying link is
+rejected, then disconnects the client, and the disconnect rule decides what
+follows. With no file and no click
+pending it requests a sleep; with one pending the pendant stays awake and
+advertises again inside the BLE window. The pendant drops the link itself
+because Android keeps it for a 4 second idle timer after the app lets go, and
+the pendant would stay awake for all of it. It disconnects rather than sleeping
+with the link up, because a deep sleep leaves the phone holding a dead link
+until the 5 second supervision timeout, and a recording made in that time
+fails its first sync attempt. If the disconnect event never arrives, the 30 s
+hard deadline still ends the session, because the app sends nothing after
+`SYNC_DONE`. The connection is not closed to a new token: a client that writes
+the token again before the link is gone authenticates again and refreshes the
+deadline. That is left open on purpose, because the pendant no longer
+advertises on a live link, so the app has no trigger to start a session there,
+and a client that holds the token could do the same at any time.
 
 The 30 s hard deadline is refreshed at advertising start, at token accept, for
 every authenticated command `loop()` processes, and after every chunk sent

@@ -310,24 +310,52 @@ static void start_ble_advertising() {
   if (client_connected) {
     return;
   }
+  DBG("[ble] advertising start cli=%d t=%lu\r\n", client_connected, millis());
   if (!ble_advertising->start()) {
     DBG("[ble] advertising start failed\r\n");
   }
 }
 
-// Level-triggered restart of advertising, checked on every loop() pass. A
-// connection or a recording can stop advertising after the event that would
-// have restarted it, so an edge-triggered restart always has a window to lose.
-// This deliberately leaves both sleep timers alone: only start_ble_if_needed()
-// sets them.
+// Level-triggered check of advertising, run on every loop() pass. A connection
+// or a recording can stop advertising after the event that would have
+// restarted it, so an edge-triggered restart always has a window to lose. This
+// check deliberately leaves both sleep timers alone, so an unauthenticated
+// connect and disconnect cycle cannot keep the pendant awake.
+//
+// The same check stops advertising while a client is connected, because "no
+// client and not advertising" does not mean "no link". The NimBLE build in
+// this Arduino core has CONFIG_BT_NIMBLE_ENABLE_CONN_REATTEMPT: at connection
+// complete it clears its advertising state at once, but calls onConnect() only
+// after the version and feature exchange with the peer, about 50 ms later. In
+// that gap the restart below fires on a link that is already up. Advertising
+// on a live link let the phone start a new session on it about once a second,
+// each session pushed the hard deadline out, and Android never dropped the
+// link, so the pendant stayed awake until the battery was empty. Asking the
+// stack whether a link exists would close the gap itself, but that state is
+// private to NimBLE; stopping here costs some tens of milliseconds of extra
+// advertising, and a second client that connects in that time is refused in
+// onConnect().
 static void ensure_advertising() {
+  if (ble_advertising == nullptr) {
+    return;
+  }
+  if (client_connected) {
+    if (ble_advertising->isAdvertising()) {
+      DBG("[ble] advertising stop, client connected t=%lu\r\n", millis());
+      if (!ble_advertising->stop()) {
+        DBG("[ble] advertising stop failed\r\n");
+      }
+    }
+    return;
+  }
   bool something_pending =
       pending_recording_count > 0 || pending_click_count > 0;
-  if (ble_advertising == nullptr || client_connected || recording_in_progress ||
-      !something_pending || !ble_window_active() ||
+  if (recording_in_progress || !something_pending || !ble_window_active() ||
       ble_advertising->isAdvertising()) {
     return;
   }
+  DBG("[ble] advertising restart cli=%d t=%lu\r\n", client_connected,
+      millis());
   if (!ble_advertising->start()) {
     DBG("[ble] advertising restart failed\r\n");
   }
@@ -1045,9 +1073,13 @@ class server_callbacks : public BLEServerCallbacks {
       server->disconnect(connection_id);
       return;
     }
-    DBG("[ble] connected\r\n");
     client_connected = true;
     owning_connection_id = connection_id;
+    // Logged after the flag is set, so the debug build does not hold the flag
+    // back for the length of a serial write: loop() reads it to decide whether
+    // it may advertise, and the normal build has no such delay.
+    DBG("[ble] connected t=%lu adv=%d\r\n", millis(),
+        ble_advertising != nullptr && ble_advertising->isAdvertising());
     // Advertising was stopped for a recording, but a connection can still
     // complete in the window before the stop reaches the controller. Refuse it:
     // a recording that runs with a client attached is exactly what lets a stale
@@ -1607,19 +1639,25 @@ void loop() {
 #if DEBUG
   if (millis() - last_heartbeat_milliseconds >= 2000) {
     last_heartbeat_milliseconds = millis();
+    // The stack's own view of advertising: a pendant that advertises while a
+    // client is connected lets the phone start session after session on one
+    // link, and nothing else in this line shows it.
+    bool advertising =
+        ble_advertising != nullptr && ble_advertising->isAdvertising();
     if (hard_sleep_deadline_milliseconds == 0) {
       DBG("[loop] hb cli=%d auth=%d sleep=%d files=%u ble=%d btn=%d rec=%d "
-          "q=%d deadline=none\r\n",
-          client_connected, connection_authenticated, sleep_requested,
-          pending_recording_count, ble_window_active(), button_state,
-          recording_in_progress, command_queue_head != command_queue_tail);
-    } else {
-      DBG("[loop] hb cli=%d auth=%d sleep=%d files=%u ble=%d btn=%d rec=%d "
-          "q=%d deadline=%ld\r\n",
+          "q=%d adv=%d deadline=none\r\n",
           client_connected, connection_authenticated, sleep_requested,
           pending_recording_count, ble_window_active(), button_state,
           recording_in_progress, command_queue_head != command_queue_tail,
-          (long)(hard_sleep_deadline_milliseconds - millis()));
+          advertising);
+    } else {
+      DBG("[loop] hb cli=%d auth=%d sleep=%d files=%u ble=%d btn=%d rec=%d "
+          "q=%d adv=%d deadline=%ld\r\n",
+          client_connected, connection_authenticated, sleep_requested,
+          pending_recording_count, ble_window_active(), button_state,
+          recording_in_progress, command_queue_head != command_queue_tail,
+          advertising, (long)(hard_sleep_deadline_milliseconds - millis()));
     }
   }
 #endif
@@ -1694,6 +1732,23 @@ void loop() {
       }
       update_file_count();
     } else if (command == command_sync_done) {
+      // The phone has nothing more to ask, so the pendant ends the session
+      // itself. Android keeps the link for a 4 second idle timer after the app
+      // lets go of it, and the pendant would stay awake for all of it.
+      // Dropping the link, rather than sleeping with it still up, tells the
+      // phone at once: a deep sleep leaves it holding a dead link until the
+      // 5 second supervision timeout, and a recording made in that time fails
+      // its first sync attempt. onDisconnect() decides what follows, so a
+      // click or a file that arrived during the session still gets its window.
+      //
+      // The disconnect only requests the teardown; onDisconnect() runs later
+      // on the NimBLE host task. Deauthenticating here, as a recording does,
+      // rejects any command still queued or arriving on the dying link, so
+      // nothing can delete a file or push the hard deadline out after the
+      // session is over.
+      DBG("[ble] sync done, disconnecting client\r\n");
+      connection_authenticated = false;
+      ble_server->disconnect(owning_connection_id);
     } else if (command == command_enter_bootloader) {
       // Set the ROM download mode flag before restarting so the bootloader
       // stays in USB/UART download mode rather than booting the application.
