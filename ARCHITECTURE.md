@@ -77,7 +77,7 @@ middle/
   directly to enable retry on mbuf exhaustion (the Arduino wrapper aborts on
   non-zero return, causing ~70–80% data loss).
 - **Storage**: LittleFS (~3 MB partition, `huge_app.csv`)
-- **Audio**: INMP441 I2S MEMS mic; IMA ADPCM encoding at 16 kHz mono (~4 KB/s)
+- **Audio**: INMP441 I2S MEMS mic; IMA ADPCM encoding at 16 kHz mono (~8 KB/s)
 - **Concurrency**: FreeRTOS — sampling loop on core 1, flash writer task on core 0
 - **Power**: CPU at 80 MHz (`board_build.f_cpu` in `platformio.ini`), the
   minimum Bluetooth allows, and BLE transmit power at 0 dBm. Both are set to
@@ -167,7 +167,7 @@ INMP441 (I2S, 32-bit stereo) → left channel >> 16 → int16 PCM
 **File format**: `.ima` — 4-byte little-endian uint32 sample count, followed by
 packed IMA ADPCM nibbles (low nibble first, two samples per byte).
 
-**Sample rate**: 16 kHz mono. Approximate data rate: ~4 KB/s ADPCM on flash,
+**Sample rate**: 16 kHz mono. Approximate data rate: ~8 KB/s ADPCM on flash,
 ~8 KB/s AAC at 64 kbps on Android.
 
 **Startup discard**: first 1600 samples (~100 ms) are discarded after I2S init
