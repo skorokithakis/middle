@@ -98,7 +98,7 @@ fun SettingsScreen(
     // the view models exist and the current permission state is only known once
     // the picker renders.
     LaunchedEffect(deviceType) {
-        if (deviceType == Settings.DEVICE_TYPE_RING) {
+        if (Settings.usesRing(deviceType)) {
             viewModel.refreshBondedDevices()
         }
     }
@@ -164,9 +164,15 @@ fun SettingsScreen(
                     onClick = { viewModel.setDeviceType(Settings.DEVICE_TYPE_RING) },
                 )
                 Text("Ring")
+                Spacer(modifier = Modifier.weight(1f))
+                RadioButton(
+                    selected = deviceType == Settings.DEVICE_TYPE_BOTH,
+                    onClick = { viewModel.setDeviceType(Settings.DEVICE_TYPE_BOTH) },
+                )
+                Text("Both")
             }
 
-            if (deviceType == Settings.DEVICE_TYPE_RING) {
+            if (Settings.usesRing(deviceType)) {
                 Spacer(modifier = Modifier.height(16.dp))
                 Text("Paired ring", style = MaterialTheme.typography.titleSmall)
                 Spacer(modifier = Modifier.height(4.dp))

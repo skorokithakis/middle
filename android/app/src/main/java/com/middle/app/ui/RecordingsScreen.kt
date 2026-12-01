@@ -81,8 +81,12 @@ fun RecordingsScreen(
     val currentlyPlaying by viewModel.currentlyPlaying.collectAsState()
     val pendingFilenames by viewModel.pendingFilenames.collectAsState()
     val syncState by SyncForegroundService.syncState.collectAsState()
-    val batteryVoltage by SyncForegroundService.batteryVoltage.collectAsState()
-    val activeDeviceType by SyncForegroundService.activeDeviceType.collectAsState()
+    val pendantBatteryVoltage by SyncForegroundService.pendantBatteryVoltage.collectAsState()
+    val ringBatteryVoltage by SyncForegroundService.ringBatteryVoltage.collectAsState()
+    // The card layout and the empty-list text follow the setting, not the
+    // running loop: the service does not run at all when its permissions are
+    // denied, and the chosen device type still has to be reflected.
+    val deviceType by viewModel.deviceType.collectAsState()
     var showDeleteAllDialog by remember { mutableStateOf(false) }
 
     val context = LocalContext.current
@@ -110,6 +114,11 @@ fun RecordingsScreen(
     // than leaving the microphone open in the background.
     LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) {
         viewModel.stopRecording()
+    }
+
+    // The device type can change in Settings while this screen is not composed.
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        viewModel.refreshDeviceType()
     }
 
     val onRecordStart = {
@@ -179,36 +188,44 @@ fun RecordingsScreen(
                 .fillMaxSize()
                 .padding(padding),
         ) {
-            // Sync status bar, shown for both devices. The ring deliberately
-            // shows a fixed label rather than transfer progress; the pendant
-            // keeps its scanning/syncing status text. The voltage is always the
-            // selected device's own reading, or "N/A" until one arrives.
+            // Sync status bar, shown for every device choice. The layout follows
+            // the chosen device type; only the status text and the voltages are
+            // live values from the service. The ring deliberately shows a fixed
+            // label rather than transfer progress; the pendant keeps its
+            // scanning/syncing status text. In both mode the card has one line
+            // per device, each with that device's own voltage, or "N/A" until
+            // one arrives.
             Card(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 8.dp),
             ) {
-                Row(
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(16.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = if (activeDeviceType == Settings.DEVICE_TYPE_RING) {
-                            stringResource(R.string.ring_status_label)
-                        } else {
-                            syncState
-                        },
-                        style = MaterialTheme.typography.bodyMedium,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Text(
-                        text = "🔋 $batteryVoltage",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    when (deviceType) {
+                        Settings.DEVICE_TYPE_RING -> SyncStatusRow(
+                            text = stringResource(R.string.ring_status_label),
+                            batteryVoltage = ringBatteryVoltage,
+                        )
+                        Settings.DEVICE_TYPE_BOTH -> {
+                            SyncStatusRow(
+                                text = syncState,
+                                batteryVoltage = pendantBatteryVoltage,
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            SyncStatusRow(
+                                text = stringResource(R.string.ring_status_label),
+                                batteryVoltage = ringBatteryVoltage,
+                            )
+                        }
+                        else -> SyncStatusRow(
+                            text = syncState,
+                            batteryVoltage = pendantBatteryVoltage,
+                        )
+                    }
                 }
             }
 
@@ -226,10 +243,13 @@ fun RecordingsScreen(
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
-                        text = if (activeDeviceType == Settings.DEVICE_TYPE_RING) {
-                            "Record on the ring. Recordings sync when the ring is near your phone."
-                        } else {
-                            "Tap the pendant button to record, then bring it near your phone to sync."
+                        text = when (deviceType) {
+                            Settings.DEVICE_TYPE_RING ->
+                                "Record on the ring. Recordings sync when the ring is near your phone."
+                            Settings.DEVICE_TYPE_BOTH ->
+                                "Record on the pendant or the ring. Recordings sync when the device is near your phone."
+                            else ->
+                                "Tap the pendant button to record, then bring it near your phone to sync."
                         },
                         style = MaterialTheme.typography.bodyMedium,
                     )
@@ -260,6 +280,26 @@ fun RecordingsScreen(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun SyncStatusRow(text: String, batteryVoltage: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.bodyMedium,
+            modifier = Modifier.weight(1f),
+        )
+        Text(
+            text = "🔋 $batteryVoltage",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }
 

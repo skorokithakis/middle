@@ -55,6 +55,12 @@ class RecordingsViewModel(application: Application) : AndroidViewModel(applicati
     private val _currentlyPlaying = MutableStateFlow<Recording?>(null)
     val currentlyPlaying: StateFlow<Recording?> = _currentlyPlaying
 
+    // The chosen device type drives the status card layout and the empty-list
+    // text, so it has to come from the setting rather than from the service:
+    // the service does not run at all when its permissions are denied.
+    private val _deviceType = MutableStateFlow(settings.deviceType)
+    val deviceType: StateFlow<String> = _deviceType
+
     private var mediaPlayer: MediaPlayer? = null
 
     fun togglePlayback(recording: Recording) {
@@ -113,6 +119,15 @@ class RecordingsViewModel(application: Application) : AndroidViewModel(applicati
 
     fun refresh() {
         repository.refresh()
+    }
+
+    /**
+     * Reloads the device type. The settings screen changes it while this screen
+     * is not composed, and the cached value would otherwise keep the old card
+     * layout.
+     */
+    fun refreshDeviceType() {
+        _deviceType.value = settings.deviceType
     }
 
     /**

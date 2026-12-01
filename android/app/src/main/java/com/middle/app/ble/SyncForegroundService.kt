@@ -44,8 +44,24 @@ import java.util.Locale
 class SyncForegroundService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+
+    // The pendant loop's per-device sync, launched in the service scope rather
+    // than as a child of the loop job, so it has to be cancelled explicitly or
+    // a pendant transfer would keep running after the device type changed.
     private var syncJob: Job? = null
-    private var syncLoopJob: Job? = null
+
+    // Each device type owns its own loop job so a switch can leave the loop
+    // that is still wanted running. Written on the main thread and read by the
+    // scan callback, which the platform calls on a binder thread.
+    @Volatile
+    private var pendantLoopJob: Job? = null
+    private var ringLoopJob: Job? = null
+
+    // Completes once every ring loop started so far has stopped. A new ring
+    // loop waits for this instead of only for the job it replaces, because a
+    // middle loop can be cancelled while it is still waiting and would
+    // otherwise let two vendor sessions run at once during a rapid switch.
+    private var ringLoopsSettled: Job? = null
 
     // Written on the main thread and by the scan callback, which the platform
     // calls on a binder thread.
@@ -67,25 +83,29 @@ class SyncForegroundService : Service() {
     private lateinit var pipelineQueue: PipelineQueue
     private lateinit var clickActionRunner: ClickActionRunner
 
-    private val batteryTracker = BatteryVoltageTracker()
+    // One tracker per device slot. A tracker only publishes a reading for the
+    // key it has selected, so the pendant's reading and the ring's cannot
+    // overwrite each other while both loops run.
+    private val pendantBatteryTracker = BatteryVoltageTracker()
+    private val ringBatteryTracker = BatteryVoltageTracker()
 
     private val sessionChangeListener: (Settings.SessionChange) -> Unit = { change ->
         when (change) {
             Settings.SessionChange.DEVICE_TYPE -> {
+                val deviceType = settings.deviceType
                 // Ignore writes that set the value that is already running; the
                 // radio buttons call the setter even when the option is already
                 // selected.
-                if (settings.deviceType != activeDeviceType.value) {
-                    startSyncLoop()
+                if (deviceType != activeDeviceType.value) {
+                    applyDeviceType(deviceType)
                 }
             }
             Settings.SessionChange.RING_DEVICE_ADDRESS -> {
                 // The running ring session caches the old ring's address and
                 // index, so a new address invalidates it even though the loop
                 // itself does not change.
-                if (activeDeviceType.value == Settings.DEVICE_TYPE_RING) {
-                    pendingRingIndexReset = true
-                    startSyncLoop()
+                if (Settings.usesRing(settings.deviceType)) {
+                    restartRingLoop()
                 }
             }
         }
@@ -108,7 +128,7 @@ class SyncForegroundService : Service() {
         )
         startForegroundNotification(getString(R.string.sync_notification_idle))
         settings.addSessionChangeListener(sessionChangeListener)
-        startSyncLoop()
+        applyDeviceType(settings.deviceType)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -119,7 +139,8 @@ class SyncForegroundService : Service() {
 
     override fun onDestroy() {
         settings.removeSessionChangeListener(sessionChangeListener)
-        stopSyncLoop()
+        stopPendantLoop()
+        stopRingLoop()
         scope.cancel()
         super.onDestroy()
     }
@@ -140,46 +161,99 @@ class SyncForegroundService : Service() {
     }
 
     /**
-     * Starts the loop for the device type currently chosen in settings,
-     * replacing any loop that is already running.
+     * Switches to [deviceType]. Each loop starts or stops only when its own
+     * wanted state changes, so a pendant sync in progress survives a change
+     * from pendant to both and a running ring session survives the reverse.
      */
-    private fun startSyncLoop() {
-        val deviceType = settings.deviceType
+    private fun applyDeviceType(deviceType: String) {
+        val ringWasRunning = ringLoopJob?.isActive == true
         _activeDeviceType.value = deviceType
-        val deviceKey = batteryDeviceKey(deviceType, settings.ringDeviceAddress)
-        // Both device types restore the last reading saved for their own key,
-        // so the bar shows the selected device's value again before it
-        // reconnects instead of resetting to N/A on every restart.
-        _batteryVoltage.value =
-            batteryTracker.select(deviceKey, settings.lastBatteryVoltage(deviceKey))
-        // Cancel the old loop synchronously, then wait for its teardown inside
-        // the new loop. A ring loop owns a session scope that the vendor uses to
-        // launch scanning and transfer work, and waiting for the loop to finish
-        // means waiting for that session too, so the vendor cannot be left
-        // running alongside its replacement.
-        val previousLoop = syncLoopJob
-        previousLoop?.cancel()
-        // The per-device sync is launched in the service scope rather than as a
-        // child of the loop job, so it has to be cancelled explicitly or a
-        // pendant transfer would keep running after the device type changed.
-        syncJob?.cancel()
-        syncJob = null
-        stopScan()
-        syncLoopJob = scope.launch {
-            previousLoop?.join()
-            when (deviceType) {
-                Settings.DEVICE_TYPE_RING -> runRingSyncLoop(deviceKey)
-                else -> runPendantSyncLoop()
-            }
+        if (Settings.usesPendant(deviceType)) startPendantLoop() else stopPendantLoop()
+        if (Settings.usesRing(deviceType)) startRingLoop() else stopRingLoop()
+        // The ring loop writes this when it starts, but it keeps running while
+        // the pendant loop is stopped, so nothing else would replace the
+        // pendant's last status text when only the ring is left.
+        if (ringWasRunning && deviceType == Settings.DEVICE_TYPE_RING) {
+            updateNotification(getString(R.string.sync_notification_ring_waiting))
         }
     }
 
-    private fun stopSyncLoop() {
-        syncLoopJob?.cancel()
-        syncLoopJob = null
+    private fun startPendantLoop() {
+        val previousLoop = pendantLoopJob
+        if (previousLoop?.isActive == true) return
+        // The pendant restores the last reading saved for it, so the bar shows
+        // its value again before it reconnects instead of resetting to N/A on
+        // every restart.
+        _pendantBatteryVoltage.value = pendantBatteryTracker.select(
+            PENDANT_DEVICE_KEY,
+            settings.lastBatteryVoltage(PENDANT_DEVICE_KEY),
+        )
+        // Waiting for the old loop keeps its teardown from stopping the new
+        // loop's scan, which uses the same scanner and callback.
+        pendantLoopJob = scope.launch {
+            previousLoop?.join()
+            runPendantSyncLoop()
+        }
+    }
+
+    /**
+     * Stops the pendant loop and everything it owns. The scan and the in-flight
+     * sync belong to this loop, so the ring loop never touches either.
+     */
+    private fun stopPendantLoop() {
+        pendantLoopJob?.cancel()
         syncJob?.cancel()
         syncJob = null
+        // The loop's finally would stop this too, but doing it here means the
+        // scan is gone before the ring loop starts scanning.
         stopScan()
+    }
+
+    private fun startRingLoop() {
+        if (ringLoopJob?.isActive == true) return
+        launchRingLoop()
+    }
+
+    /**
+     * Replaces the running ring loop, which is what a ring address change
+     * needs: the session caches the old ring's address and index.
+     */
+    private fun restartRingLoop() {
+        // The address setter reset the index, but a completion from the old
+        // session can commit over the reset before it stops. The fresh session
+        // re-resets once the old one has been joined, so it cannot be
+        // overwritten by it.
+        pendingRingIndexReset = true
+        ringLoopJob?.cancel()
+        launchRingLoop()
+    }
+
+    private fun launchRingLoop() {
+        val ringDeviceKey =
+            batteryDeviceKey(Settings.DEVICE_TYPE_RING, settings.ringDeviceAddress)
+        // Restoring the new ring's own stored reading stops the previous
+        // ring's value from being shown while the new one reconnects.
+        _ringBatteryVoltage.value = ringBatteryTracker.select(
+            ringDeviceKey,
+            settings.lastBatteryVoltage(ringDeviceKey),
+        )
+        val previousLoopsSettled = ringLoopsSettled
+        val loopJob = scope.launch {
+            previousLoopsSettled?.join()
+            runRingSyncLoop(ringDeviceKey)
+        }
+        ringLoopJob = loopJob
+        // Covers this loop's own teardown, including the bounded wait for the
+        // vendor session, so a loop that replaces it never starts alongside it.
+        ringLoopsSettled = scope.launch {
+            previousLoopsSettled?.join()
+            loopJob.join()
+        }
+    }
+
+    /** Stops the ring loop. The pendant loop is left alone. */
+    private fun stopRingLoop() {
+        ringLoopJob?.cancel()
     }
 
     private suspend fun runPendantSyncLoop() {
@@ -222,7 +296,12 @@ class SyncForegroundService : Service() {
     private suspend fun runRingSyncLoop(ringDeviceKey: String) {
         // Deliberately fixed: ring transfers are fast enough that surfacing the
         // vendor's per-collection progress is not worth the extra state.
-        updateNotification(getString(R.string.sync_notification_ring_waiting))
+        //
+        // The ring owns the status text only when it is the only device running;
+        // in both mode the pendant loop's text stays on screen.
+        if (activeDeviceType.value == Settings.DEVICE_TYPE_RING) {
+            updateNotification(getString(R.string.sync_notification_ring_waiting))
+        }
         while (true) {
             // Each attempt gets a fresh session. The IndexSyncLoop seeds the
             // collection index from Settings when it is constructed, so after a
@@ -259,8 +338,8 @@ class SyncForegroundService : Service() {
                         // reportRing returns null for a null/zero reading or a
                         // device that is no longer selected, so only a real
                         // reading for this ring is published and persisted.
-                        batteryTracker.reportRing(ringDeviceKey, millivolts)?.let { text ->
-                            _batteryVoltage.value = text
+                        ringBatteryTracker.reportRing(ringDeviceKey, millivolts)?.let { text ->
+                            _ringBatteryVoltage.value = text
                             settings.setLastBatteryVoltage(ringDeviceKey, text)
                         }
                     },
@@ -288,7 +367,7 @@ class SyncForegroundService : Service() {
                 // The wait is bounded because the vendor session ships native
                 // code and coroutine cancellation cannot interrupt a blocking
                 // JNI call. Without a bound, a hang inside the vendor would trap
-                // this NonCancellable join forever, so even stopSyncLoop() could
+                // this NonCancellable join forever, so even stopping the loop could
                 // not break it and ring sync would stay dead until the app was
                 // force-stopped. The bound keeps a vendor hang from killing our
                 // own loop, and the warning makes the choice explicit: if it
@@ -309,9 +388,10 @@ class SyncForegroundService : Service() {
                 }
             }
             // Without a pause a run() that returns immediately would spin, and a
-            // deterministic failure is retried forever by design. Keeping the
-            // delay at least as long as before stops a persistent failure from
-            // hammering the BLE radio.
+            // deterministic failure is retried forever by design. The pause is
+            // long enough that a persistent failure cannot spend the whole
+            // five-starts-in-30-seconds quota, which the pendant loop shares,
+            // and silence the pendant scan.
             delay(RING_LOOP_RESTART_DELAY_MILLIS)
         }
     }
@@ -389,8 +469,8 @@ class SyncForegroundService : Service() {
     private val scanCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
             // A result can still arrive after the scanner was stopped, so ignore
-            // it when the ring loop has taken over.
-            if (activeDeviceType.value == Settings.DEVICE_TYPE_RING) return
+            // it unless the pendant loop is the one running the scan.
+            if (pendantLoopJob?.isActive != true) return
             // The scan stays up while a sync runs, so a pendant that keeps
             // advertising during one is ignored rather than starting a second
             // sync. This also covers the results that keep coming for the few
@@ -429,7 +509,7 @@ class SyncForegroundService : Service() {
     private suspend fun syncWithDevice(scanResult: ScanResult) {
         val manager = PendantBleManager(this)
         try {
-            updateNotification(getString(R.string.sync_notification_connecting))
+            updatePendantStatus(getString(R.string.sync_notification_connecting))
             manager.connectTo(scanResult.device)
             Log.d(TAG, "Connected to pendant.")
 
@@ -456,19 +536,19 @@ class SyncForegroundService : Service() {
             val millivolts = manager.readVoltageMillivolts()
             if (millivolts != null) {
                 val formatted = formatBatteryVoltage(millivolts)
-                batteryTracker.reportPendant(PENDANT_DEVICE_KEY, millivolts)
-                    ?.let { _batteryVoltage.value = it }
+                pendantBatteryTracker.reportPendant(PENDANT_DEVICE_KEY, millivolts)
+                    ?.let { _pendantBatteryVoltage.value = it }
                 settings.setLastBatteryVoltage(PENDANT_DEVICE_KEY, formatted)
                 Log.d(TAG, "Battery voltage: $formatted ($millivolts mV)")
                 maybePostBatteryLowNotification(millivolts)
             } else {
-                batteryTracker.reportUnavailable(PENDANT_DEVICE_KEY)
-                    ?.let { _batteryVoltage.value = it }
+                pendantBatteryTracker.reportUnavailable(PENDANT_DEVICE_KEY)
+                    ?.let { _pendantBatteryVoltage.value = it }
                 settings.setLastBatteryVoltage(PENDANT_DEVICE_KEY, UNKNOWN_BATTERY_VOLTAGE)
                 Log.d(TAG, "Voltage characteristic not available.")
             }
 
-            updateNotification(getString(R.string.sync_notification_syncing))
+            updatePendantStatus(getString(R.string.sync_notification_syncing))
             val fileCount = manager.readFileCount()
             Log.d(TAG, "[SyncDebug] readFileCount() returned $fileCount.")
 
@@ -483,7 +563,7 @@ class SyncForegroundService : Service() {
             try {
                 for (i in 0 until fileCount) {
                     Log.d(TAG, "Requesting file ${i + 1}/$fileCount...")
-                    updateNotification("Syncing file ${i + 1}/$fileCount...")
+                    updatePendantStatus("Syncing file ${i + 1}/$fileCount...")
 
                     val imaData = manager.requestNextFile()
                     Log.d(TAG, "[SyncDebug] requestNextFile() returned ${if (imaData == null) "null" else "${imaData.size} bytes"}.")
@@ -535,8 +615,19 @@ class SyncForegroundService : Service() {
             } catch (exception: Exception) {
                 Log.w(TAG, "Disconnect error: $exception")
             }
-            updateNotification(getString(R.string.sync_notification_scanning))
+            updatePendantStatus(getString(R.string.sync_notification_scanning))
         }
+    }
+
+    /**
+     * Writes the pendant loop's status text. The per-device sync runs as its
+     * own job, so it can still be finishing when the loop that started it has
+     * been replaced by the ring loop; writing then would overwrite the ring
+     * loop's fixed text.
+     */
+    private fun updatePendantStatus(text: String) {
+        if (pendantLoopJob?.isActive != true) return
+        updateNotification(text)
     }
 
     private fun maybePostBatteryLowNotification(millivolts: Int) {
@@ -627,9 +718,12 @@ class SyncForegroundService : Service() {
         private const val BATTERY_LOW_THRESHOLD_MV = 3860
         private const val BATTERY_LOW_DEBOUNCE_MS = 6 * 60 * 60 * 1000L
 
-        // Matches the pause the pendant loop uses while a sync is in flight, so
-        // a ring session that ends immediately is retried at the same cadence.
-        private const val RING_LOOP_RESTART_DELAY_MILLIS = 500L
+        // A ring session restart is a scan start by the vendor library, and the
+        // app's five-starts-in-30-seconds quota is shared with the pendant
+        // loop. A failure that repeated every 500 ms would spend the whole
+        // quota and silently stop the pendant scan, so the retry is slow enough
+        // that a persistent failure cannot starve the other loop.
+        private const val RING_LOOP_RESTART_DELAY_MILLIS = 30_000L
 
         // Long enough that a normal vendor teardown finishes, short enough that
         // a native hang does not keep ring sync stalled for long. Three seconds
@@ -640,12 +734,18 @@ class SyncForegroundService : Service() {
         private val _syncState = MutableStateFlow("Idle")
         val syncState: StateFlow<String> = _syncState
 
-        private val _batteryVoltage = MutableStateFlow(UNKNOWN_BATTERY_VOLTAGE)
-        val batteryVoltage: StateFlow<String> = _batteryVoltage
+        // One reading per device slot: the pendant and the selected ring can
+        // run together, so each keeps its own value instead of taking turns.
+        private val _pendantBatteryVoltage = MutableStateFlow(UNKNOWN_BATTERY_VOLTAGE)
+        val pendantBatteryVoltage: StateFlow<String> = _pendantBatteryVoltage
 
-        // The device type of the loop that is currently running. The recordings
-        // screen uses it to label the ring and to pick device-specific copy.
-        // Null until the service has started its first loop.
+        private val _ringBatteryVoltage = MutableStateFlow(UNKNOWN_BATTERY_VOLTAGE)
+        val ringBatteryVoltage: StateFlow<String> = _ringBatteryVoltage
+
+        // The device type currently in effect, pendant, ring or both. The
+        // recordings screen uses it to label the ring, to pick device-specific
+        // copy, and to decide whether the card shows one line or two. Null
+        // until the service has started its first loop.
         private val _activeDeviceType = MutableStateFlow<String?>(null)
         val activeDeviceType: StateFlow<String?> = _activeDeviceType
 

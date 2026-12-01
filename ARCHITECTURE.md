@@ -400,28 +400,54 @@ Key details:
 
 ## Sync device selection
 
-The app syncs from one device at a time, chosen by the `deviceType` setting
-(`pendant` or `ring`, pendant by default so existing installs keep working).
+The app syncs from the devices chosen by the `deviceType` setting: `pendant`,
+`ring`, or `both`. Pendant is the default so existing installs keep working. An
+older build that reads `both` falls into its pendant branch, which is accepted.
 
-`SyncForegroundService` starts either `runPendantSyncLoop()` (the original
-custom-GATT scan loop) or `runRingSyncLoop()` (which drives `IndexSyncLoop` and
-the vendor haversine library). The two loops share nothing at the transport
-level; the only seam is `RecordingsRepository`, which both feed.
+`SyncForegroundService` runs `runPendantSyncLoop()` (the original custom-GATT
+scan loop) and/or `runRingSyncLoop()` (which drives `IndexSyncLoop` and the
+vendor haversine library), each in its own long-lived job. The two loops share
+nothing at the transport level; the only seam is `RecordingsRepository`, which
+both feed. `Settings.usesPendant()` and `Settings.usesRing()` are the single
+definition of which loops a device type wants, used by the service and the
+screens.
+
+A device type change starts or stops only the loops whose wanted state changed.
+A change from pendant to both keeps the running pendant loop, so an in-flight
+pendant sync and its scan carry on. A change from both to ring keeps the running
+ring loop, so its vendor session is not interrupted. The in-flight pendant sync
+and the pendant scan belong to the pendant loop and are stopped only with it, so
+the ring loop never touches either. A ring address change restarts only the ring
+loop, keeping the pending index reset and the bounded teardown wait; the new
+loop waits for every earlier ring loop's teardown before it starts, so two
+vendor sessions do not run at once across a switch. If a vendor session does not
+stop within the timeout, a warning is logged and the loop carries on, so a stuck
+vendor can still overlap its replacement, as before.
 
 Each loop restarts itself after a failed or finished session, and the service
-cancels the running loop when the setting changes, so no app restart is needed.
-Both paths hand each saved recording to the process-wide `PipelineQueue` (via
+cancels the loop when its wanted state goes away, so no app restart is needed.
+The ring loop waits 30 seconds between attempts: each restart is a scan start by
+the vendor library, and the five-starts-in-30-seconds quota is shared with the
+pendant loop, so a fast retry loop would silently stop the pendant scan. Both
+paths hand each saved recording to the process-wide `PipelineQueue` (via
 `MiddleApplication`), which transcribes and delivers it outside the sync
 session, so a cancelled session cannot affect an in-flight job.
 
-The recordings screen's status bar is shown for both devices. The pendant fills
+The recordings screen's status bar is shown for every choice. The pendant fills
 in its status text and its voltage characteristic's reading. The ring
 deliberately shows a fixed `Index` label rather than transfer progress (the
 vendor does report per-collection status, but the bar does not surface it) and
 reads voltage from the `batteryVoltageMilliV` field of the vendor's collection
 metadata during a transfer. It is a per-collection value, not a live battery
-query. Readings are tracked per device (the device type, plus the ring's
-address) so switching device type or ring never shows another device's value.
+query. In both mode the card has two lines: the pendant's status text with its
+voltage, then the `Index` label with the ring's voltage. Only the pendant loop
+writes the status text and the foreground notification while it runs; the ring
+loop writes its fixed `Waiting for ring…` text only in ring mode.
+
+Readings are tracked per device (the pendant, plus the ring's address), one
+tracker per device slot, so the pendant and the ring keep their own displayed
+values while both loops run and switching device type or ring never shows
+another device's value.
 Each device's last reading is also persisted under that same per-device key, so
 the selected device's value is shown again after an app or service restart. The
 pendant keeps its original stored key so an upgrade preserves a value saved
@@ -436,9 +462,11 @@ posted; the ring has no alert.
 runtime permissions it needs are already granted; otherwise the user must open
 the app so it can request them.
 
-`Settings` exposes `addDeviceTypeListener`/`removeDeviceTypeListener` because
-`EncryptedSharedPreferences` change listeners only fire on the writing instance,
-and the settings UI and the service each build their own `Settings`.
+`Settings` exposes `addSessionChangeListener`/`removeSessionChangeListener`
+because `EncryptedSharedPreferences` change listeners only fire on the writing
+instance, and the settings UI and the service each build their own `Settings`.
+The change carries its kind so a repeated device type write restarts nothing
+while a ring address write always invalidates the running ring session.
 
 ---
 
@@ -541,10 +569,10 @@ voltage divider. Non-linear correction applied: `factor = 13020 − 65 × raw_mV
 
 | Screen | Route | Description |
 |---|---|---|
-| Recordings | `recordings` | List of synced recordings (newest first). Each card shows timestamp, duration, transcript preview (3 lines), and play/share/delete/retry-pipeline buttons. A header card always shows the selected device's sync status (a fixed `Index` label for the ring) and its battery voltage. A hold-to-record mic button saves a phone voice note through the same transcribe/webhook pipeline (no new-recording notification). |
-| Actions | `actions` | Ordered list of actions. Each card has a type label, enable toggle, editable pattern, a "stop after this action" switch, move up/down and delete; webhook cards add URL and body template fields, and fake-call cards add caller name/number fields, a multiline message field (prefilled with filler lines), a contact picker and a hint with a button to open the phone app's Calling accounts settings. Top bar adds an alarm, reminder, webhook, fake-call, play-media, hang-up or take-photo action; adding a hang-up action or picking a non-Off hang-up click count asks for the `ANSWER_PHONE_CALLS` permission, and adding or binding a take-photo action asks for `CAMERA` (plus `WRITE_EXTERNAL_STORAGE` on Android 9 and below). The Ring button section binds each of the 1/2/3 clicks to an action and offers a "Hang up calls with" Off/1/2/3 dropdown as the separate hang-up override. A calendar row picks the calendar for reminders, and a card is shown when the overlay permission is missing. |
+| Recordings | `recordings` | List of synced recordings (newest first). Each card shows timestamp, duration, transcript preview (3 lines), and play/share/delete/retry-pipeline buttons. A header card always shows the sync status and battery voltage: one line for the pendant, one fixed `Index` line for the ring, or both lines in Both mode. A hold-to-record mic button saves a phone voice note through the same transcribe/webhook pipeline (no new-recording notification). |
+| Actions | `actions` | Ordered list of actions. Each card has a type label, enable toggle, editable pattern, a "stop after this action" switch, move up/down and delete; webhook cards add URL and body template fields, and fake-call cards add caller name/number fields, a multiline message field (prefilled with filler lines), a contact picker and a hint with a button to open the phone app's Calling accounts settings. Top bar adds an alarm, reminder, webhook, fake-call, play-media, hang-up or take-photo action; adding a hang-up action or picking a non-Off hang-up click count asks for the `ANSWER_PHONE_CALLS` permission, and adding or binding a take-photo action asks for `CAMERA` (plus `WRITE_EXTERNAL_STORAGE` on Android 9 and below). The Ring button section binds each of the 1/2/3 clicks to an action and offers a "Hang up calls with" Off/1/2/3 dropdown as the separate hang-up override. It is shown for the ring and for both. A calendar row picks the calendar for reminders, and a card is shown when the overlay permission is missing. |
 | Log | `log` | Monospace pipeline and webhook delivery log (last 50 entries, errors in red). |
-| Settings | `settings` | Sync device choice (pendant or ring) with a bonded-ring picker when ring is selected, transcription provider and its API key (masked), Spotify Client ID and Client Secret (masked), background sync toggle, transcription toggle, pairing token and unpair, settings backup export/import, and a link to the system's digital-assistant picker. |
+| Settings | `settings` | Sync device choice (pendant, ring or both) with a bonded-ring picker when the ring is included, transcription provider and its API key (masked), Spotify Client ID and Client Secret (masked), background sync toggle, transcription toggle, pairing token and unpair, settings backup export/import, and a link to the system's digital-assistant picker. |
 | Assistant | `ASSIST` / `VOICE_COMMAND` | Not a nav route: a dialog-style card shown when the system assistant is triggered (long-press power). Shows "Listening…" and elapsed time with a Stop button; Silero VAD ends the recording when the speaker stops, then it saves through the same pipeline. Has no launcher icon and is excluded from recents. |
 
 Navigation uses a `ModalNavigationDrawer` (hamburger icon in each screen's top bar).
@@ -595,7 +623,7 @@ A new recording saved by either sync path posts a "New recording added" notifica
 | `android/.../WebhookClient.kt` | OkHttp POST, Basic Auth from URL credentials |
 | `android/.../BootReceiver.kt` | Restarts the sync service after reboot when permissions allow |
 | `android/.../PendantBleManager.kt` | Nordic BLE manager: scan, connect, sync orchestration |
-| `android/.../SyncForegroundService.kt` | Foreground service: selects the pendant or ring loop, pairing handshake, per-file sync, enqueues saved recordings for the pipeline |
+| `android/.../SyncForegroundService.kt` | Foreground service: runs the pendant loop, the ring loop, or both, pairing handshake, per-file sync, enqueues saved recordings for the pipeline |
 | `android/.../IndexSyncLoop.kt` | Ring path: awaits Bluetooth, collects vendor satellite statuses, persists completed ring audio |
 | `android/.../TranscriptionClient.kt` | OpenAI, ElevenLabs and Soniox transcription API calls |
 | `android/.../AudioEncoder.kt` | MediaCodec AAC encoder + MediaMuxer → M4A |

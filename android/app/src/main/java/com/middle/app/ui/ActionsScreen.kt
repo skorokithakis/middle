@@ -326,7 +326,7 @@ fun ActionsScreen(
                         voicePreview = voicePreview,
                     )
                 }
-                if (deviceType == AppSettings.DEVICE_TYPE_RING) {
+                if (AppSettings.usesRing(deviceType)) {
                     item {
                         RingButtonSection(
                             clickActions = clickActions,
@@ -693,8 +693,8 @@ private val CLICK_COUNTS = listOf(1, 2, 3)
 private val HANG_UP_CLICK_COUNTS = listOf(0, 1, 2, 3)
 
 /**
- * The ring button's per click-count bindings. It is only shown for the ring,
- * because a pendant has no button to click.
+ * The ring button's per click-count bindings. It is shown for the ring and for
+ * both, because a pendant has no button to click on its own.
  */
 @Composable
 private fun RingButtonSection(

@@ -461,6 +461,23 @@ class Settings(context: Context) {
         const val DEVICE_TYPE_PENDANT = "pendant"
         const val DEVICE_TYPE_RING = "ring"
 
+        /** Runs the pendant loop and the ring loop together. */
+        const val DEVICE_TYPE_BOTH = "both"
+
+        /**
+         * True when [deviceType] includes the pendant loop. Both runs it
+         * alongside the ring, so only ring excludes it.
+         */
+        fun usesPendant(deviceType: String): Boolean = deviceType != DEVICE_TYPE_RING
+
+        /**
+         * True when [deviceType] includes the ring loop. Both runs it
+         * alongside the pendant, so only pendant excludes it. An unrecognised
+         * value falls back to the pendant-only behaviour of older builds.
+         */
+        fun usesRing(deviceType: String): Boolean =
+            deviceType == DEVICE_TYPE_RING || deviceType == DEVICE_TYPE_BOTH
+
         /** The battery-reading key of the single pendant. */
         const val PENDANT_DEVICE_KEY = "pendant"
 
