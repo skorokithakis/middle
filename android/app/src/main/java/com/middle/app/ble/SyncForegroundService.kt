@@ -533,6 +533,16 @@ class SyncForegroundService : Service() {
                 }
             }
 
+            // The read consumes the firmware's pending count and its advertising
+            // window, so it happens on every sync even when no slot is bound.
+            // Running the gesture on the service's IO dispatcher, as the ring's
+            // clicks are, keeps a webhook from delaying the file transfer.
+            val clicks = manager.readClickCount()
+            Log.d(TAG, "[sync] readClickCount() returned $clicks.")
+            if (clicks > 0) {
+                scope.launch(Dispatchers.IO) { clickActionRunner.run(clicks) }
+            }
+
             val millivolts = manager.readVoltageMillivolts()
             if (millivolts != null) {
                 val formatted = formatBatteryVoltage(millivolts)

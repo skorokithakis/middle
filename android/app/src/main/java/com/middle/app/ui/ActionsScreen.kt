@@ -93,7 +93,6 @@ fun ActionsScreen(
     val actions by viewModel.actions.collectAsState()
     val clickActions by viewModel.clickActions.collectAsState()
     val hangUpClickCount by viewModel.hangUpClickCount.collectAsState()
-    val deviceType by viewModel.deviceType.collectAsState()
     val selectedCalendarName by viewModel.selectedCalendarName.collectAsState()
     val calendars by viewModel.calendars.collectAsState()
     val context = LocalContext.current
@@ -210,8 +209,8 @@ fun ActionsScreen(
         scope.launch {
             val contact = withContext(Dispatchers.IO) { readContact(context, uri) }
                 ?: return@launch
-            // The picker is opened from both the action list and a ring click
-            // slot, so the id selects whichever list holds it. A click slot is
+            // The picker is opened from both the action list and a click slot,
+            // so the id selects whichever list holds it. A click slot is
             // written back through setClickAction instead of updateAction.
             val action = viewModel.actions.value.firstOrNull { it.id == actionId }
             if (action != null) {
@@ -326,23 +325,21 @@ fun ActionsScreen(
                         voicePreview = voicePreview,
                     )
                 }
-                if (AppSettings.usesRing(deviceType)) {
-                    item {
-                        RingButtonSection(
-                            clickActions = clickActions,
-                            hangUpClickCount = hangUpClickCount,
-                            onSetClickAction = { count, action ->
-                                if (action?.type == ActionType.TAKE_PHOTO) ensureCameraPermission()
-                                viewModel.setClickAction(count, action)
-                            },
-                            onSetHangUpClickCount = { count ->
-                                if (count > 0) ensureHangUpPermission()
-                                viewModel.setHangUpClickCount(count)
-                            },
-                            onChooseContact = chooseContact,
-                            voicePreview = voicePreview,
-                        )
-                    }
+                item {
+                    ButtonClickSection(
+                        clickActions = clickActions,
+                        hangUpClickCount = hangUpClickCount,
+                        onSetClickAction = { count, action ->
+                            if (action?.type == ActionType.TAKE_PHOTO) ensureCameraPermission()
+                            viewModel.setClickAction(count, action)
+                        },
+                        onSetHangUpClickCount = { count ->
+                            if (count > 0) ensureHangUpPermission()
+                            viewModel.setHangUpClickCount(count)
+                        },
+                        onChooseContact = chooseContact,
+                        voicePreview = voicePreview,
+                    )
                 }
             }
         }
@@ -686,18 +683,19 @@ private fun FakeCallFields(
     }
 }
 
-/** The three click slots the ring button exposes. */
+/** The three click slots a device button exposes. */
 private val CLICK_COUNTS = listOf(1, 2, 3)
 
 /** The counts the hang-up override offers; 0 is "Off". */
 private val HANG_UP_CLICK_COUNTS = listOf(0, 1, 2, 3)
 
 /**
- * The ring button's per click-count bindings. It is shown for the ring and for
- * both, because a pendant has no button to click on its own.
+ * The per click-count bindings the pendant and the ring share. Both report a
+ * button gesture as a click count, so the section is shown for every device
+ * type rather than only when a ring is selected.
  */
 @Composable
-private fun RingButtonSection(
+private fun ButtonClickSection(
     clickActions: Map<Int, Action>,
     hangUpClickCount: Int,
     onSetClickAction: (Int, Action?) -> Unit,

@@ -3,9 +3,9 @@ package com.middle.app.data
 import android.util.Log
 
 /**
- * Runs the action bound to a ring button click count.
+ * Runs the action bound to a button click count.
  *
- * A ring click is a bare collection: it carries no audio and no transcript, so a
+ * A button click is a bare collection: it carries no audio and no transcript, so a
  * click action runs once, against an empty transcript, and is never queued or
  * retried. It is fire-and-forget — a webhook is a single best-effort POST and
  * the local actions are synchronous system calls. A click can arrive while the
@@ -37,50 +37,50 @@ class ClickActionRunner(
             val hangUpCount = hangUpClickCount()
             if (hangUpCount > 0 && clickCount == hangUpCount) {
                 if (endCall()) {
-                    WebhookLog.info("Ring hang-up: ended a call")
+                    WebhookLog.info("Button hang-up: ended a call")
                     return
                 }
                 // False also covers a failed precondition, which ActionRunner
                 // logs on its own line, so this does not claim there was no call.
-                WebhookLog.info("Ring hang-up: no call ended")
+                WebhookLog.info("Button hang-up: no call ended")
             }
 
             val bound = clickActions()[clickCount]
             if (bound == null) {
-                WebhookLog.info("Ring click $clickCount: no action bound")
+                WebhookLog.info("Button click $clickCount: no action bound")
                 return
             }
             action = bound
             if (!bound.enabled) {
-                WebhookLog.info("Ring click $clickCount: action ${bound.id} is disabled")
+                WebhookLog.info("Button click $clickCount: action ${bound.id} is disabled")
                 return
             }
 
             when (bound.type) {
                 ActionType.WEBHOOK -> {
-                    WebhookLog.info("Ring click $clickCount: running WEBHOOK")
+                    WebhookLog.info("Button click $clickCount: running WEBHOOK")
                     runWebhook(bound)
                 }
                 // A click has no transcript, so only the types that make sense
                 // on their own are offered in the click-action UI.
                 ActionType.FAKE_CALL -> {
-                    WebhookLog.info("Ring click $clickCount: running FAKE_CALL")
+                    WebhookLog.info("Button click $clickCount: running FAKE_CALL")
                     runAction(ActionHit(bound, rest = "", index = 0))
                 }
                 ActionType.MEDIA_KEY -> {
                     WebhookLog.info(
-                        "Ring click $clickCount: running MEDIA_KEY (${bound.mediaKey})",
+                        "Button click $clickCount: running MEDIA_KEY (${bound.mediaKey})",
                     )
                     runAction(ActionHit(bound, rest = "", index = 0))
                 }
                 ActionType.TAKE_PHOTO -> {
-                    WebhookLog.info("Ring click $clickCount: running TAKE_PHOTO")
+                    WebhookLog.info("Button click $clickCount: running TAKE_PHOTO")
                     runAction(ActionHit(bound, rest = "", index = 0))
                 }
                 ActionType.ALARM, ActionType.CALENDAR, ActionType.PLAY_MEDIA -> {
                     Log.w(TAG, "Ignoring ${bound.type} click action ${bound.id}: it needs a transcript")
                     WebhookLog.info(
-                        "Ring click $clickCount: ignoring ${bound.type}: it needs a transcript",
+                        "Button click $clickCount: ignoring ${bound.type}: it needs a transcript",
                     )
                 }
                 // HANG_UP left a slot in an earlier build, when it was a click
@@ -88,7 +88,7 @@ class ClickActionRunner(
                 // can still supply one, so it is logged and ignored.
                 ActionType.HANG_UP -> {
                     Log.w(TAG, "Ignoring HANG_UP click action ${bound.id}: hang up is now a setting")
-                    WebhookLog.info("Ring click $clickCount: ignoring HANG_UP: hang up is a setting")
+                    WebhookLog.info("Button click $clickCount: ignoring HANG_UP: hang up is a setting")
                 }
             }
         } catch (exception: Exception) {

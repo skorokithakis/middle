@@ -34,7 +34,7 @@ data class SettingsBackup(
     val webhookBodyTemplate: String? = null,
     val actions: List<Action>? = null,
     val clickActions: Map<Int, Action>? = null,
-    // The ring click count that tries to end a call first, 0 for off.
+    // The button click count that tries to end a call first, 0 for off.
     val hangUpClickCount: Int? = null,
     val pairedDeviceAddress: String? = null,
     val pairingToken: String? = null,
@@ -153,7 +153,7 @@ class Settings(context: Context) {
         get() = prefs.getString(KEY_ACTIONS, null)?.let { Action.parseJsonOrNull(it) } ?: emptyList()
         set(value) = prefs.edit().putString(KEY_ACTIONS, Action.toJson(value)).apply()
 
-    // One action per ring click count, stored as one JSON object string keyed
+    // One action per button click count, stored as one JSON object string keyed
     // by the count. An absent or malformed key reads as no click actions.
     var clickActions: Map<Int, Action>
         get() = prefs.getString(KEY_CLICK_ACTIONS, null)
@@ -162,7 +162,7 @@ class Settings(context: Context) {
         set(value) =
             prefs.edit().putString(KEY_CLICK_ACTIONS, Action.clickActionsToJson(value)).apply()
 
-    // The ring click count that ends a call instead of running its slot action.
+    // The button click count that ends a call instead of running its slot action.
     // 0 means off; ClickActionRunner treats any value outside 1..3 as off too.
     var hangUpClickCount: Int
         get() = prefs.getInt(KEY_HANG_UP_CLICK_COUNT, 0)

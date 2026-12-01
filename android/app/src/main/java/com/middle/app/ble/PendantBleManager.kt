@@ -29,6 +29,7 @@ class PendantBleManager(context: Context) : BleManager(context) {
     private var commandCharacteristic: BluetoothGattCharacteristic? = null
     private var voltageCharacteristic: BluetoothGattCharacteristic? = null
     private var pairingCharacteristic: BluetoothGattCharacteristic? = null
+    private var clickCountCharacteristic: BluetoothGattCharacteristic? = null
 
     // Holds the attempt in flight so the notification callback (set once per
     // session) can write to whichever file is currently being received.
@@ -60,11 +61,16 @@ class PendantBleManager(context: Context) : BleManager(context) {
         // Voltage is optional — older firmware may not expose it.
         voltageCharacteristic = service.getCharacteristic(CHARACTERISTIC_VOLTAGE_UUID)
         pairingCharacteristic = service.getCharacteristic(CHARACTERISTIC_PAIRING_UUID)
+        // Required rather than optional: a pendant clicks its button to run the
+        // same slots as the ring, and firmware without this characteristic
+        // predates that feature, so syncing it would silently drop clicks.
+        clickCountCharacteristic = service.getCharacteristic(CHARACTERISTIC_CLICK_COUNT_UUID)
         return fileCountCharacteristic != null
             && fileInfoCharacteristic != null
             && audioDataCharacteristic != null
             && commandCharacteristic != null
             && pairingCharacteristic != null
+            && clickCountCharacteristic != null
     }
 
     override fun onServicesInvalidated() {
@@ -74,6 +80,7 @@ class PendantBleManager(context: Context) : BleManager(context) {
         commandCharacteristic = null
         voltageCharacteristic = null
         pairingCharacteristic = null
+        clickCountCharacteristic = null
     }
 
     override fun initialize() {
@@ -121,6 +128,18 @@ class PendantBleManager(context: Context) : BleManager(context) {
                 BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT,
             ).suspend()
         }
+    }
+
+    /**
+     * Reads the click count of the last completed button gesture. The firmware
+     * clears the count on an authenticated read, so each gesture is delivered
+     * once; an unauthenticated read returns 0 and leaves it for the owner.
+     */
+    suspend fun readClickCount(): Int {
+        val characteristic = clickCountCharacteristic
+            ?: throw IllegalStateException("Not connected or service not discovered.")
+        val data = withTimeout(GATT_OPERATION_TIMEOUT_MILLIS) { readCharacteristic(characteristic).suspend() }
+        return (data.value?.firstOrNull()?.toInt() ?: 0) and 0xFF
     }
 
     suspend fun readFileCount(): Int {

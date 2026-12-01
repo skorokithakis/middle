@@ -82,7 +82,7 @@ data class Action(
         // garden" does not fire.
         const val DEFAULT_TAKE_PHOTO_PATTERN = """^(take a )?(photo|picture)\b"""
 
-        // The ring button supports one, two or three clicks.
+        // A device button supports one, two or three clicks.
         private const val MIN_CLICK_COUNT = 1
         private const val MAX_CLICK_COUNT = 3
 

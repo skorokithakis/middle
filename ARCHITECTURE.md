@@ -24,7 +24,7 @@ middle/
 │       │   ├── Action.kt               # Action data class + ALARM/CALENDAR/WEBHOOK/FAKE_CALL/PLAY_MEDIA/MEDIA_KEY/HANG_UP/TAKE_PHOTO enum; list persisted as one JSON array string, click actions as one JSON object
 │       │   ├── ActionMatcher.kt        # Pure ordered pattern/rest rules, no time parsing (unit tested)
 │       │   ├── ActionRunner.kt         # Runs ALARM/CALENDAR/FAKE_CALL/PLAY_MEDIA/MEDIA_KEY/HANG_UP/TAKE_PHOTO hits: time-parse, clock app, calendar write, Telecom fake call or call end, Spotify Web API search, media transport key or photo capture
-│       │   ├── ClickActionRunner.kt    # Runs the action bound to a ring button click count (one best-effort attempt, no queueing)
+│       │   ├── ClickActionRunner.kt    # Runs the action bound to a button click count (one best-effort attempt, no queueing)
 │       │   ├── PipelineQueue.kt        # Durable transcribe-then-webhook jobs; runs the action phase after a transcription
 │       │   ├── PipelinePolicy.kt       # Pure backoff/outcome rules (unit tested)
 │       │   ├── Recording.kt            # Data class; parses filename for timestamp + duration
@@ -118,6 +118,7 @@ middle/
 | Command      | `0004` | Write       | Commands from phone to pendant |
 | Voltage      | `0005` | Read        | Battery millivolts (uint16 LE); optional — older firmware may omit it |
 | Pairing      | `0006` | Read+Write  | Ownership token: read returns 0x00 (unclaimed) or 0x01 (claimed); write sends 16-byte token |
+| Click Count  | `0007` | Read        | Clicks in the last completed button gesture (uint8, 1–3). Reads 0 for an unauthenticated connection without clearing; an authenticated read returns the count and clears it |
 
 **Commands**: `REQUEST_NEXT=0x01`, `ACK_RECEIVED=0x02`, `SYNC_DONE=0x03`, `START_STREAM=0x04`
 
@@ -125,16 +126,17 @@ middle/
 
 **Sync sequence** (per file):
 1. Phone reads `Pairing` characteristic; if pendant is unclaimed (0x00), phone writes a fresh 16-byte random token and stores it + the MAC. If pendant is already claimed (0x01) and the phone has a stored token, phone writes the stored token; firmware disconnects if it doesn't match.
-2. Phone reads `File Count`.
-3. Phone writes `REQUEST_NEXT`; firmware opens the file and sets `File Info` but does not stream yet.
-4. Phone waits 100 ms, then reads `File Info` for expected byte count.
-5. Phone writes `START_STREAM`; firmware begins sending the file as BLE notifications.
-6. Phone reassembles chunks until `expected_size` bytes received. An attempt fails
+2. Phone reads `Click Count`; the authenticated read returns the last gesture's count and clears it, and a count above 0 runs the shared click slots off the sync path.
+3. Phone reads `File Count`.
+4. Phone writes `REQUEST_NEXT`; firmware opens the file and sets `File Info` but does not stream yet.
+5. Phone waits 100 ms, then reads `File Info` for expected byte count.
+6. Phone writes `START_STREAM`; firmware begins sending the file as BLE notifications.
+7. Phone reassembles chunks until `expected_size` bytes received. An attempt fails
    after 10 s without a chunk, counted from `START_STREAM` and then from the last
    chunk; there is no limit on the total transfer time.
-7. Phone writes `ACK_RECEIVED`; firmware deletes the file from flash.
-8. Repeat for each file.
-9. Phone writes `SYNC_DONE` when all files are done.
+8. Phone writes `ACK_RECEIVED`; firmware deletes the file from flash.
+9. Repeat for each file.
+10. Phone writes `SYNC_DONE` when all files are done.
 
 **Retry**: up to 3 attempts per file, each on the same connection. An attempt
 drops every chunk that arrives before it writes `START_STREAM`, so a chunk still
@@ -173,8 +175,9 @@ packed IMA ADPCM nibbles (low nibble first, two samples per byte).
 **Startup discard**: first 1600 samples (~100 ms) are discarded after I2S init
 to skip the INMP441's internal startup transient.
 
-**Minimum recording**: recordings shorter than 1000 ms are discarded (used as
-a sync-only tap gesture).
+**Minimum recording**: presses shorter than 1000 ms save nothing. A press under
+400 ms is delivered to the phone as a click instead (see Button gestures); a
+press of 400 ms or more is not a click and drops any clicks counted before it.
 
 ---
 
@@ -248,7 +251,7 @@ ALARM/CALENDAR/FAKE_CALL/PLAY_MEDIA/MEDIA_KEY/HANG_UP/TAKE_PHOTO side effects
 (unit-tested by
 `ActionRunnerTest.kt`), and `TimeParseClient.kt` asks the model for a time
 (unit-tested by `TimeParseClientTest.kt`). A separate `ClickActionRunner.kt`
-runs one action for a ring button click (see Ring button clicks).
+runs one action for a button click (see Button clicks).
 
 Key details:
 - The whole list is one JSON array string under a single `Settings` key
@@ -477,7 +480,10 @@ while a ring address write always invalidates the running ring session.
 
 ---
 
-## Ring button clicks
+## Button clicks
+
+The pendant and the ring both report button gestures as a click count, and the
+app runs the same slots for either device.
 
 The Index 01 ring reports button presses through the vendor's transfer statuses,
 not as a separate command. `IndexSyncLoop` feeds every `TransferStatus` to the
@@ -485,7 +491,9 @@ vendor's `ButtonSequenceDebouncer`, which merges the ring's partial sequences
 over a 700 ms window into whole gestures; when a gesture completes,
 `parseRingButtonClickCount()` turns it into a click count. Only sequences made
 entirely of `short` presses count: a `long` token means a hold (or the first half
-of hold-to-record), and counts outside 1..3 are not clicks.
+of hold-to-record), and counts outside 1..3 are not clicks. The pendant reports a
+finished gesture by keeping the count in the `Click Count` characteristic until
+an authenticated read collects it (see Button gestures above).
 
 `Settings.clickActions` maps each count (1, 2, 3) to at most one `Action`,
 persisted as one JSON object under a single preference key. A click with no bound
@@ -496,14 +504,16 @@ slot: its click first tries to end a call through `ActionRunner.endCall()`. When
 a call was ended the click stops there and the bound slot action is skipped; when
 there was no call to end (or the override is off, or the click is another count)
 the slot runs as usual. The override applies even when no action is bound to that
-count. The Actions screen offers Off / 1 / 2 / 3 in the Ring button section and
+count. The Actions screen offers Off / 1 / 2 / 3 in the Button clicks section and
 asks for `ANSWER_PHONE_CALLS` when a non-Off count is picked.
 
 A click is a bare collection: it carries no audio and no transcript, so it is not
-run through the durable pipeline queue. `SyncForegroundService` receives each
-click through `IndexSyncLoop`'s `onClicks` callback and launches
-`ClickActionRunner` on the service scope's IO dispatcher — deliberately not the
-ring session's scope, so a session restart cannot cancel an in-flight webhook.
+run through the durable pipeline queue. The ring delivers each click through
+`IndexSyncLoop`'s `onClicks` callback; the pendant path in
+`SyncForegroundService` reads the count once the pairing token is accepted, before
+the file count. Either path launches `ClickActionRunner` on the service scope's
+IO dispatcher — deliberately not a ring session's scope, so a session restart or a
+file transfer cannot cancel or delay an in-flight webhook.
 The runner reads the bound action and:
 
 - `WEBHOOK`: one best-effort POST via `WebhookClient` with `$transcript` and
@@ -526,16 +536,105 @@ the same click every session.
 
 ---
 
+## Button gestures
+
+Presses are counted by a GPIO interrupt on the button pin (any edge), installed
+at the top of `setup()` before the NVS and LittleFS work. `loop()` blocks for the
+whole of a recording and for every file create, scan and delete, so a tap that
+both starts and ends inside one of those blocks would never reach its 20 ms poll.
+The handler is registered with `ESP_INTR_FLAG_IRAM`, because this core is built
+without `CONFIG_ARDUINO_ISR_IRAM`: `attachInterrupt()` would register a non-IRAM
+interrupt that the flash driver masks for every page write and erase, which is
+exactly when a click is most likely to be missed. The handler therefore lives in
+IRAM, touches only DRAM, and reads the GPIO input register instead of
+`digitalRead()` (both that and `.rodata` live in flash).
+
+The handler is stateless: every edge is pushed to a lock-free queue with its
+timestamp and the level it found, and `loop()` owns all button state. Splitting
+that state between the interrupt and `loop()` let the two disagree about the
+button, and a disagreement could block a finalize or a sleep forever. `loop()`
+drains the queue in order, applies the 30 ms debounce there (measured against
+the previous physical edge), and builds presses with their start and duration.
+After every drain it reconciles against the live pin: a button it thinks is down
+while the pin is HIGH is released at the last edge time (or now), and one it
+thinks is up while the pin is LOW is pressed now. A dropped edge or a debounced
+one therefore costs accuracy at worst, never a stuck state.
+
+Every press still starts the microphone at once, from the same pin poll that
+always did (`record_from_button()`). The duration decides afterwards what the
+phone is told:
+
+| Press duration | Result |
+|---|---|
+| under 400 ms | click, counted into the open gesture |
+| 400 ms or more | not a click, and drops the clicks counted before it |
+
+Gesture rules, all in edge order:
+
+- A press that starts more than 400 ms after the previous release begins a new
+  gesture even when both presses arrive in one drain: the open count is
+  finalized first, and a discard ends before this press is classified.
+- A count of 1, 2 or 3 is delivered once 400 ms pass with the button up.
+- A fourth click drops the gesture and enters a discard state, which swallows
+  clicks until a real 400 ms gap with no press at all; a press that starts after
+  that gap clears it and begins a fresh gesture. The discard only affects
+  classification, so it never holds sleep off.
+
+Clicks live in RAM only. A finalized count brings BLE up through
+`start_ble_if_needed()`, which otherwise only advertises while recordings are
+pending, and the phone reads it from the `Click Count` characteristic. An
+unauthenticated read returns 0 without clearing it; an authenticated read
+returns the count and clears it in one atomic exchange so a concurrent finalize
+cannot lose a click. Advertising is never started while a client is connected:
+the connected phone already owns the session. Finalizing therefore refreshes
+the 10 s BLE window itself rather than relying on the advertising start, so a
+phone that is already attached still has time to read the count. While a count
+is pending and that window is active neither sleep path runs; the 30 s hard
+deadline remains the absolute bound, because a click is not worth staying awake
+for. A pending count also keeps advertising alive after a disconnect on the same
+10 s window a recording gets, so the disconnect cannot end the session before
+the phone has read it. If the pendant deep-sleeps first the click is lost, which
+is intended: the phone runs a click action when it arrives, and one that arrives
+minutes late would fire against the wrong moment.
+
+Only one client can own a session. `onConnect()` disconnects a second peer
+immediately without touching `client_connected` or `connection_authenticated`,
+and `onDisconnect()` only clears state and may request a sleep when the
+disconnecting handle is the owner's. Every privileged characteristic callback
+(pairing write, command write, click count read) also compares the descriptor's
+connection handle with the owner before touching session state. The ownership
+check uses the descriptor handle because the NimBLE backend keeps `m_connId`
+from the last connect and does not update it on disconnect; every disconnect in
+the firmware targets the stored owner handle for the same reason.
+
+Advertising is handed back by a level-triggered check at the end of every
+`loop()` pass: when no client is connected, no recording runs, something is
+waiting (files or a count), the BLE window is active and the radio is not
+already advertising, it starts advertising. None of the connect, disconnect or
+recording paths has to win a race to restart it, and the check never touches
+the sleep timers, so only the initial bring-up extends the window.
+
+The one press the interrupt cannot see is the one that woke the pendant: it
+started before `setup()` ran. `setup()` samples the pin once, right after arming
+the interrupt, and only seeds `loop()`'s initial state: a press still down began
+at boot, and a button already HIGH on an EXT0 wake is one completed click at
+that moment. Any edge in the race window is reconciled against the pin by the
+same drain logic.
+
+---
+
 ## Firmware device lifecycle
 
 ```
 [Deep sleep, ~7µA] → button press (ext0 wakeup)
-  → if button LOW: stop advertising, deauthenticate and drop any client, then
-    record IMA ADPCM to LittleFS
-  → if duration < 1000ms: discard (sync-only tap)
-  → start BLE advertising (10 s window, 30 s hard deadline)
+  → every press starts the microphone; the interrupt counts its duration
+  → if the button is still held when setup() samples it: stop advertising,
+    deauthenticate and drop any client, then record IMA ADPCM to LittleFS
+  → if the press was under 400 ms it is a click instead (see Button gestures)
+  → a saved recording or a finalized click starts BLE advertising (10 s window,
+    30 s hard deadline)
     → phone connects → sync all pending files → ACK → delete from flash
-    → no connection → recordings accumulate on flash
+    → no connection → recordings accumulate on flash, clicks are lost on sleep
   → deep sleep
 ```
 
@@ -543,8 +642,8 @@ The 30 s hard deadline is refreshed at advertising start, at token accept, for
 every authenticated command `loop()` processes, and after every chunk sent
 during a stream. A session is therefore cut only after 30 s without real
 activity, instead of between two commands of a long sync. Unauthenticated
-activity never extends it (`resume_ble_advertising()` deliberately leaves both
-timers alone).
+activity never extends it: advertising is restarted by a level-triggered check
+in `loop()` that deliberately leaves both timers alone.
 
 A recording never overlaps a BLE connection. When `loop()` starts a recording
 (a button edge, or the button press that abandoned a stream) it stops
@@ -577,7 +676,7 @@ voltage divider. Non-linear correction applied: `factor = 13020 − 65 × raw_mV
 | Screen | Route | Description |
 |---|---|---|
 | Recordings | `recordings` | List of synced recordings (newest first). Each card shows timestamp, duration, transcript preview (3 lines), and play/share/delete/retry-pipeline buttons. A header card always shows the sync status and battery voltage: one line for the pendant, one fixed `Index` line for the ring, or both lines in Both mode. A hold-to-record mic button saves a phone voice note through the same transcribe/webhook pipeline (no new-recording notification). |
-| Actions | `actions` | Ordered list of actions. Each card has a type label, enable toggle, editable pattern, a "stop after this action" switch, move up/down and delete; webhook cards add URL and body template fields, and fake-call cards add caller name/number fields, a multiline message field (prefilled with filler lines), a contact picker and a hint with a button to open the phone app's Calling accounts settings. Top bar adds an alarm, reminder, webhook, fake-call, play-media, hang-up or take-photo action; adding a hang-up action or picking a non-Off hang-up click count asks for the `ANSWER_PHONE_CALLS` permission, and adding or binding a take-photo action asks for `CAMERA` (plus `WRITE_EXTERNAL_STORAGE` on Android 9 and below). The Ring button section binds each of the 1/2/3 clicks to an action and offers a "Hang up calls with" Off/1/2/3 dropdown as the separate hang-up override. It is shown for the ring and for both. A calendar row picks the calendar for reminders, and a card is shown when the overlay permission is missing. |
+| Actions | `actions` | Ordered list of actions. Each card has a type label, enable toggle, editable pattern, a "stop after this action" switch, move up/down and delete; webhook cards add URL and body template fields, and fake-call cards add caller name/number fields, a multiline message field (prefilled with filler lines), a contact picker and a hint with a button to open the phone app's Calling accounts settings. Top bar adds an alarm, reminder, webhook, fake-call, play-media, hang-up or take-photo action; adding a hang-up action or picking a non-Off hang-up click count asks for the `ANSWER_PHONE_CALLS` permission, and adding or binding a take-photo action asks for `CAMERA` (plus `WRITE_EXTERNAL_STORAGE` on Android 9 and below). The Button clicks section binds each of the 1/2/3 clicks to an action and offers a "Hang up calls with" Off/1/2/3 dropdown as the separate hang-up override. It is shown for every device type, because the pendant and the ring share the slots. A calendar row picks the calendar for reminders, and a card is shown when the overlay permission is missing. |
 | Log | `log` | Monospace pipeline and webhook delivery log (last 50 entries, errors in red). |
 | Settings | `settings` | Sync device choice (pendant, ring or both) with a bonded-ring picker when the ring is included, transcription provider and its API key (masked), Spotify Client ID and Client Secret (masked), background sync toggle, transcription toggle, pairing token and unpair, settings backup export/import, and a link to the system's digital-assistant picker. |
 | Assistant | `ASSIST` / `VOICE_COMMAND` | Not a nav route: a dialog-style card shown when the system assistant is triggered (long-press power). Shows "Listening…" and elapsed time with a Stop button; Silero VAD ends the recording when the speaker stops, then it saves through the same pipeline. Has no launcher icon and is excluded from recents. |
@@ -690,7 +789,7 @@ pio check -e esp32-s3-devkitc-1        # static analysis
   outcome classification; `ActionTest.kt` covers action JSON parsing and
   round-tripping; `ActionMatcherTest.kt` the ordered pattern/rest rules;
   `ActionRunnerTest.kt` the time/calendar helpers; `ClickActionRunnerTest.kt` the
-  ring-click dispatch rules; `WebhookClientTest.kt` the
+  click dispatch rules; `WebhookClientTest.kt` the
   body template substitution; `TimeParseClientTest.kt` the time-parse response;
   and `SpeechEndpointerTest.kt` the VAD endpointer's reframing and stop/discard
   rules. There are no firmware tests or Android instrumentation

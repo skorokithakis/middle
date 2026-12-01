@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include <atomic>
 #include <BLEDevice.h>
 #include <BLEServer.h>
 #include <BLEUtils.h>
@@ -7,6 +8,8 @@
 #include <driver/i2s_std.h>
 #include <driver/rtc_io.h>
 #include <esp_sleep.h>
+#include <esp_timer.h>
+#include <soc/gpio_reg.h>
 #include <soc/rtc_cntl_reg.h>
 // NimBLE API for direct notification calls with congestion retry. The Arduino
 // BLE wrapper calls ble_gatts_notify_custom but silently aborts on non-zero
@@ -185,6 +188,8 @@ static const char *characteristic_voltage_uuid =
     "19b10005-e8f2-537e-4f6c-d104768a1214";
 static const char *characteristic_pairing_uuid =
     "19b10006-e8f2-537e-4f6c-d104768a1214";
+static const char *characteristic_click_count_uuid =
+    "19b10007-e8f2-537e-4f6c-d104768a1214";
 
 static const uint8_t command_request_next = 0x01;
 static const uint8_t command_ack_received = 0x02;
@@ -201,6 +206,7 @@ static BLECharacteristic *file_info_characteristic = nullptr;
 static BLECharacteristic *audio_data_characteristic = nullptr;
 static BLECharacteristic *voltage_characteristic = nullptr;
 static BLECharacteristic *pairing_characteristic = nullptr;
+static BLECharacteristic *click_count_characteristic = nullptr;
 static BLEAdvertising *ble_advertising = nullptr;
 
 // Lock-free single-producer (BLE callback) single-consumer (loop()) command
@@ -236,7 +242,17 @@ static void command_queue_clear() {
 }
 static volatile bool client_connected = false;
 static volatile bool connection_authenticated = false;
+// Handle of the one client that owns the session. A second connection is
+// refused in onConnect(), and only this handle may clear the session state in
+// onDisconnect(). 0xFFFF is BLE_HS_CONN_HANDLE_NONE.
+static volatile uint16_t owning_connection_id = 0xFFFF;
 static volatile uint16_t pending_recording_count = 0;
+// Clicks of the last completed gesture, waiting for an authenticated read.
+// Kept in RAM only: a click acts on the phone when it arrives, so one that
+// cannot be delivered before the pendant sleeps is dropped rather than
+// replayed later, when it would fire the gesture at the wrong moment. The
+// exchange in the read callback makes the read-and-clear atomic.
+static std::atomic<uint8_t> pending_click_count{0};
 static volatile bool sleep_requested = false;
 // Set on the Arduino task before a loop() recording stops advertising or
 // disconnects a client, read on the NimBLE host task in onDisconnect(). It
@@ -284,23 +300,36 @@ static void start_ble_advertising() {
   if (ble_advertising == nullptr) {
     return;
   }
+  // A live client already owns the session. Advertising now would let a second
+  // phone connect, and connection_authenticated is global, so that second link
+  // would inherit the first one's authentication. The timers are still set so
+  // that, once a disconnecting client is gone, ensure_advertising() finds the
+  // window open and advertises the new recording or click.
   ble_active_until_milliseconds = millis() + ble_keepalive_milliseconds;
   hard_sleep_deadline_milliseconds = millis() + 30000;
+  if (client_connected) {
+    return;
+  }
   if (!ble_advertising->start()) {
     DBG("[ble] advertising start failed\r\n");
   }
 }
 
-// Restarts advertising after a disconnect without touching either sleep timer.
-// Only start_ble_advertising() (called on initial BLE bring-up) is allowed to
-// set the deadlines; unauthenticated connect/disconnect cycles must not extend
-// them.
-static void resume_ble_advertising() {
-  if (ble_advertising == nullptr) {
+// Level-triggered restart of advertising, checked on every loop() pass. A
+// connection or a recording can stop advertising after the event that would
+// have restarted it, so an edge-triggered restart always has a window to lose.
+// This deliberately leaves both sleep timers alone: only start_ble_if_needed()
+// sets them.
+static void ensure_advertising() {
+  bool something_pending =
+      pending_recording_count > 0 || pending_click_count > 0;
+  if (ble_advertising == nullptr || client_connected || recording_in_progress ||
+      !something_pending || !ble_window_active() ||
+      ble_advertising->isAdvertising()) {
     return;
   }
   if (!ble_advertising->start()) {
-    DBG("[ble] advertising resume failed\r\n");
+    DBG("[ble] advertising restart failed\r\n");
   }
 }
 
@@ -855,7 +884,7 @@ static bool stream_prepared_file() {
     return false;
   }
 
-  uint16_t connection_id = ble_server->getConnId();
+  uint16_t connection_id = owning_connection_id;
   uint16_t attribute_handle = audio_data_characteristic->getHandle();
 
   // BLE notification payload is MTU minus 3 bytes of ATT header. Fall back to
@@ -1002,20 +1031,40 @@ static bool nvs_erase_pair_token() {
 }
 
 class server_callbacks : public BLEServerCallbacks {
-  void onConnect(BLEServer *server) override {
+  // The descriptor overload is the only one that names the peer: the NimBLE
+  // backend keeps m_connId from the last connect and does not update it on a
+  // disconnect, so getConnId() cannot tell which client just left.
+  void onConnect(BLEServer *server, ble_gap_conn_desc *descriptor) override {
+    uint16_t connection_id = descriptor->conn_handle;
+    // A second client is refused before it can touch the session: the
+    // authentication flag is global, and m_connId would also start pointing at
+    // this peer. The refusal leaves the owner's state alone, so only the
+    // owner's disconnect clears it.
+    if (client_connected) {
+      DBG("[ble] second client, disconnecting\r\n");
+      server->disconnect(connection_id);
+      return;
+    }
     DBG("[ble] connected\r\n");
     client_connected = true;
+    owning_connection_id = connection_id;
     // Advertising was stopped for a recording, but a connection can still
     // complete in the window before the stop reaches the controller. Refuse it:
     // a recording that runs with a client attached is exactly what lets a stale
     // File Info reach the phone, which then ACKs a file it never streamed.
     if (recording_in_progress) {
       DBG("[ble] connected during recording, disconnecting\r\n");
-      server->disconnect(server->getConnId());
+      server->disconnect(connection_id);
     }
   }
 
-  void onDisconnect(BLEServer *server) override {
+  void onDisconnect(BLEServer *server, ble_gap_conn_desc *descriptor) override {
+    if (descriptor->conn_handle != owning_connection_id) {
+      // The refused second client: the session still belongs to the owner.
+      DBG("[ble] non-owning disconnect\r\n");
+      return;
+    }
+    owning_connection_id = 0xFFFF;
     client_connected = false;
     connection_authenticated = false;
     command_queue_clear();
@@ -1033,25 +1082,36 @@ class server_callbacks : public BLEServerCallbacks {
     const char *branch = "sleep";
     if (recording_in_progress) {
       branch = "recording";
-    } else if (pending_recording_count > 0) {
-      branch = "resume-advertising";
+    } else if (pending_recording_count > 0 || pending_click_count > 0) {
+      branch = "keep-awake";
     }
-    DBG("[ble] disconnected files=%u recording=%d branch=%s\r\n",
-        pending_recording_count, recording_in_progress, branch);
+    DBG("[ble] disconnected files=%u clicks=%u recording=%d branch=%s\r\n",
+        pending_recording_count, pending_click_count.load(),
+        recording_in_progress, branch);
 #endif
     if (recording_in_progress) {
       return;
     }
-    if (pending_recording_count > 0) {
-      resume_ble_advertising();
-    } else {
+    // Advertising is restarted by loop()'s level-triggered check, which also
+    // respects the window; this only decides whether the disconnect ends the
+    // session. A pending count keeps the pendant awake on the same window a
+    // recording gets.
+    if (pending_recording_count == 0 && pending_click_count == 0) {
       sleep_requested = true;
     }
   }
 };
 
 class command_callbacks : public BLECharacteristicCallbacks {
-  void onWrite(BLECharacteristic *characteristic) override {
+  void onWrite(BLECharacteristic *characteristic,
+               ble_gap_conn_desc *descriptor) override {
+    // Only the owning connection may touch the session. The handle comes from
+    // the descriptor because the NimBLE backend's getConnId() is stale after a
+    // disconnect.
+    if (descriptor->conn_handle != owning_connection_id) {
+      DBG("[ble] command write from non-owner\r\n");
+      return;
+    }
     String value = characteristic->getValue();
     if (value.length() > 0) {
       command_queue_push((uint8_t)value[0]);
@@ -1066,14 +1126,19 @@ class pairing_callbacks : public BLECharacteristicCallbacks {
     characteristic->setValue(&status, 1);
   }
 
-  void onWrite(BLECharacteristic *characteristic) override {
+  void onWrite(BLECharacteristic *characteristic,
+               ble_gap_conn_desc *descriptor) override {
+    if (descriptor->conn_handle != owning_connection_id) {
+      DBG("[ble] pairing write from non-owner\r\n");
+      return;
+    }
     // A connection that raced the advertising stop can still write the token.
     // Never authenticate while the microphone is capturing: loop() cannot
     // refresh File Info then, so an authenticated REQUEST_NEXT + ACK would
     // delete a file the phone never streamed.
     if (recording_in_progress) {
       DBG("[ble] pairing write during recording, disconnecting\r\n");
-      ble_server->disconnect(ble_server->getConnId());
+      ble_server->disconnect(owning_connection_id);
       return;
     }
 
@@ -1081,7 +1146,7 @@ class pairing_callbacks : public BLECharacteristicCallbacks {
     if ((size_t)value.length() != pairing_token_length) {
       DBG("[ble] pairing write wrong length %d, disconnecting\r\n",
           value.length());
-      ble_server->disconnect(ble_server->getConnId());
+      ble_server->disconnect(owning_connection_id);
       return;
     }
 
@@ -1092,7 +1157,7 @@ class pairing_callbacks : public BLECharacteristicCallbacks {
     if (!claimed) {
       if (!nvs_write_pair_token(written_token)) {
         // NVS write failed — disconnect rather than silently grant access.
-        ble_server->disconnect(ble_server->getConnId());
+        ble_server->disconnect(owning_connection_id);
         return;
       }
       DBG("[ble] paired with new token\r\n");
@@ -1102,7 +1167,7 @@ class pairing_callbacks : public BLECharacteristicCallbacks {
     } else {
       if (memcmp(written_token, stored_token, pairing_token_length) != 0) {
         DBG("[ble] token mismatch, disconnecting\r\n");
-        ble_server->disconnect(ble_server->getConnId());
+        ble_server->disconnect(owning_connection_id);
         return;
       }
       DBG("[ble] token verified\r\n");
@@ -1110,6 +1175,29 @@ class pairing_callbacks : public BLECharacteristicCallbacks {
       ble_active_until_milliseconds = millis() + ble_keepalive_milliseconds;
       hard_sleep_deadline_milliseconds = millis() + 30000;
     }
+  }
+};
+
+// A click count is only released to the phone that owns the pendant, and the
+// read consumes it: the phone runs the gesture once, not once per read.
+class click_count_callbacks : public BLECharacteristicCallbacks {
+  void onRead(BLECharacteristic *characteristic,
+              ble_gap_conn_desc *descriptor) override {
+    uint8_t count = 0;
+    if (descriptor->conn_handle != owning_connection_id) {
+      DBG("[btn] count read from non-owner\r\n");
+    } else if (connection_authenticated) {
+      // Exchange rather than load-then-store: a read racing loop()'s finalize
+      // must take the old count or the new one, never lose a click between the
+      // two steps.
+      count = pending_click_count.exchange(0);
+      DBG("[btn] read count %u\r\n", count);
+    } else {
+      // Reading 0 without clearing keeps the click for the authenticated
+      // session instead of revealing it to an unpaired connection.
+      DBG("[btn] count read rejected, not authenticated\r\n");
+    }
+    characteristic->setValue(&count, 1);
   }
 };
 
@@ -1148,6 +1236,12 @@ static void init_ble() {
       BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE);
   pairing_characteristic->setCallbacks(new pairing_callbacks());
 
+  click_count_characteristic = service->createCharacteristic(
+      characteristic_click_count_uuid, BLECharacteristic::PROPERTY_READ);
+  click_count_characteristic->setCallbacks(new click_count_callbacks());
+  uint8_t initial_click_count = 0;
+  click_count_characteristic->setValue(&initial_click_count, 1);
+
   update_file_count();
   uint32_t file_size = 0;
   file_info_characteristic->setValue(file_size);
@@ -1162,9 +1256,11 @@ static bool ble_initialized = false;
 
 static void start_ble_if_needed() {
   update_file_count();
-  DBG("[ble] start_ble_if_needed: %u files, advertising=%d\r\n",
-      pending_recording_count, pending_recording_count > 0);
-  if (pending_recording_count > 0) {
+  bool anything_pending =
+      pending_recording_count > 0 || pending_click_count > 0;
+  DBG("[ble] start_ble_if_needed: %u files, %u clicks, advertising=%d\r\n",
+      pending_recording_count, pending_click_count.load(), anything_pending);
+  if (anything_pending) {
     if (!ble_initialized) {
       init_ble();
       ble_initialized = true;
@@ -1174,6 +1270,231 @@ static void start_ble_if_needed() {
     DBG("[bat] Battery: %u mV\r\n", millivolts);
     start_ble_advertising();
   }
+}
+
+// Button gestures.
+//
+// Presses are counted from the pin interrupt rather than from loop(): loop()
+// blocks for the whole of a recording, for every file create/delete and for
+// each LittleFS scan, and a tap that starts and ends inside one of those
+// blocks would otherwise be lost. Every press still starts a recording from
+// loop()'s poll, so the interrupt only decides afterwards what the phone is
+// told: a tap is a click, and a press of 400 ms or more is not.
+//
+// The interrupt is deliberately stateless: it pushes every edge with its time
+// and the level it found in the pad register, and loop() owns the debounce and
+// the press state. Splitting that state between the two was what let the
+// interrupt's idea of the button disagree with the pin, and a disagreement
+// could block a finalize or a sleep forever.
+//
+// The handler runs from IRAM because LittleFS erases pages with the flash
+// cache disabled. Anything it touches therefore has to be in DRAM, so it reads
+// the pad register directly instead of digitalRead() and keeps its constants
+// in .dram1: both digitalRead() and .rodata live in flash and would fault. It
+// also reads esp_timer_get_time() rather than millis(): this core puts millis()
+// in flash, and the timer is the only clock the interrupt can reach.
+static const uint32_t button_debounce_microseconds = 30000;
+static const uint32_t button_gpio_mask DRAM_ATTR = 1u << pin_button;
+static const size_t button_edge_capacity DRAM_ATTR = 16;
+
+static const uint32_t click_maximum_milliseconds = 400;
+static const uint32_t click_gap_milliseconds = 400;
+static const uint8_t click_sequence_maximum = 3;
+
+struct button_edge {
+  uint32_t microseconds;
+  bool level_high;
+};
+
+// Lock-free single-producer (interrupt) single-consumer (loop()) queue of
+// edges. The interrupt and loop() run on the same core, which is why the
+// indexes can be plain volatiles.
+static button_edge button_edges[button_edge_capacity];
+static volatile size_t button_edge_head = 0;
+static volatile size_t button_edge_tail = 0;
+
+// loop()'s view of the button, reconstructed from those edges. The press start
+// is the only part a lone level cannot give, and it is what turns a release
+// into a click or a hold.
+static bool button_down = false;
+static uint32_t button_press_started_microseconds = 0;
+static uint32_t button_last_edge_microseconds = 0;
+
+// Clicks counted in the gesture that is still open and the time after which it
+// is final: the release of its last click plus the gap. The discard flag
+// swallows clicks after a fourth one.
+static uint8_t click_sequence_count = 0;
+static bool click_discard = false;
+static uint32_t click_sequence_deadline_microseconds = 0;
+
+static void IRAM_ATTR button_isr(void *) {
+  size_t next_tail = (button_edge_tail + 1) % button_edge_capacity;
+  if (next_tail == button_edge_head) {
+    // A full queue drops this edge. loop() reconciles against the live pin
+    // after every drain, so a dropped edge costs accuracy, never a stuck
+    // state. Nothing may be logged from here: Serial lives in flash and would
+    // fault with the cache off.
+    return;
+  }
+  button_edges[button_edge_tail].microseconds = (uint32_t)esp_timer_get_time();
+  button_edges[button_edge_tail].level_high =
+      (REG_READ(GPIO_IN_REG) & button_gpio_mask) != 0;
+  button_edge_tail = next_tail;
+}
+
+// Installs the handler with ESP_INTR_FLAG_IRAM instead of using
+// attachInterrupt(): this core is built without CONFIG_ARDUINO_ISR_IRAM, so
+// attachInterrupt() registers the handler as a non-IRAM interrupt that the
+// flash driver masks for the whole of every page write and erase. A tap made
+// while a recording is being written would be hidden by the cache being off,
+// which is exactly the case the interrupt exists for. Nothing else in the
+// firmware uses the GPIO interrupt service.
+static void install_button_interrupt() {
+  esp_err_t err = gpio_install_isr_service(ESP_INTR_FLAG_IRAM);
+  if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+    DBG("[btn] gpio isr service install failed: %d\r\n", err);
+    return;
+  }
+  gpio_set_intr_type((gpio_num_t)pin_button, GPIO_INTR_ANYEDGE);
+  err = gpio_isr_handler_add((gpio_num_t)pin_button, button_isr, nullptr);
+  if (err != ESP_OK) {
+    DBG("[btn] button interrupt add failed: %d\r\n", err);
+  }
+}
+
+// Hands the open gesture's count to the phone. The count waits in RAM until an
+// authenticated read collects it. The keepalive window is refreshed even when
+// start_ble_if_needed() skips advertising for a connected client, so that
+// client still has time to read the count before an idle sleep.
+static void finalize_click_sequence() {
+  uint8_t count = click_sequence_count;
+  click_sequence_count = 0;
+  pending_click_count = count;
+  // A disconnect can have requested a sleep while the gesture was still open.
+  // Delivering the count needs the same BLE window a recording gets, so the
+  // request is dropped here exactly as record_from_button() does after a save.
+  sleep_requested = false;
+  ble_active_until_milliseconds = millis() + ble_keepalive_milliseconds;
+  DBG("[btn] %u clicks\r\n", count);
+  start_ble_if_needed();
+}
+
+// Applies one completed press. A press that began more than the gap after the
+// previous release starts a fresh gesture: the open count is delivered and a
+// discard ends, even when both presses were drained together.
+static void handle_button_press(uint32_t started_microseconds,
+                                uint32_t duration_microseconds) {
+  // The deadline is the previous release plus the gap.
+  if ((int32_t)(started_microseconds - click_sequence_deadline_microseconds) >
+      0) {
+    if (click_sequence_count > 0) {
+      finalize_click_sequence();
+    }
+    click_discard = false;
+  }
+
+  if (duration_microseconds >= click_maximum_milliseconds * 1000) {
+    // A hold is not a click, and it also drops the clicks counted before it.
+    DBG("[btn] press %lu ms, sequence dropped\r\n",
+        (unsigned long)(duration_microseconds / 1000));
+    click_sequence_count = 0;
+  } else if (click_discard) {
+    DBG("[btn] click swallowed\r\n");
+  } else if (click_sequence_count >= click_sequence_maximum) {
+    // The phone has three slots, so a fourth click drops the gesture. The
+    // discard state swallows the rest until a real gap with no press.
+    DBG("[btn] more than %u clicks, sequence dropped\r\n",
+        click_sequence_maximum);
+    click_sequence_count = 0;
+    click_discard = true;
+  } else {
+    click_sequence_count++;
+    DBG("[btn] click %u (%lu ms)\r\n", click_sequence_count,
+        (unsigned long)(duration_microseconds / 1000));
+  }
+
+  // Every release, including a swallowed click, restarts the gap: the discard
+  // has to last until 400 ms pass with no press at all.
+  click_sequence_deadline_microseconds =
+      started_microseconds + duration_microseconds +
+      click_gap_milliseconds * 1000;
+}
+
+// Delivers the open count 400 ms after its last release.
+static void process_click_sequence(uint32_t now_microseconds) {
+  if (click_sequence_count == 0 || button_down) {
+    return;
+  }
+  if ((int32_t)(now_microseconds - click_sequence_deadline_microseconds) < 0) {
+    return;
+  }
+  finalize_click_sequence();
+}
+
+// Turns the queued edges into presses, in order, with the debounce applied
+// here rather than in the interrupt. Afterwards the state is reconciled
+// against the live pin: an edge can be dropped when the queue is full or
+// skipped by the debounce, and a press that existed only in loop()'s state
+// would block finalize and sleep forever.
+static void process_button_edges() {
+  while (button_edge_head != button_edge_tail) {
+    uint32_t microseconds = button_edges[button_edge_head].microseconds;
+    bool level_high = button_edges[button_edge_head].level_high;
+    button_edge_head = (button_edge_head + 1) % button_edge_capacity;
+
+    // The debounce is measured against the previous physical edge, so a bounce
+    // train keeps resetting it and only the last edge of the train can change
+    // the state. The edge time is kept even when it is ignored: it is the best
+    // estimate of when the pin last moved if a release edge is missed.
+    bool debounced =
+        button_last_edge_microseconds != 0 &&
+        microseconds - button_last_edge_microseconds <
+            button_debounce_microseconds;
+    button_last_edge_microseconds = microseconds;
+    if (debounced || level_high != button_down) {
+      continue;
+    }
+    if (!level_high) {
+      button_down = true;
+      button_press_started_microseconds = microseconds;
+      continue;
+    }
+    button_down = false;
+    handle_button_press(button_press_started_microseconds,
+                        microseconds - button_press_started_microseconds);
+  }
+
+  uint32_t now_microseconds = (uint32_t)esp_timer_get_time();
+  bool pin_high = digitalRead(pin_button) == HIGH;
+  if (button_down && pin_high) {
+    // The release edge was dropped or debounced away. Assume it happened at
+    // the last edge, but never before the press started.
+    uint32_t released_microseconds = button_last_edge_microseconds;
+    if ((int32_t)(released_microseconds -
+                  button_press_started_microseconds) <= 0) {
+      released_microseconds = now_microseconds;
+    }
+    button_down = false;
+    handle_button_press(button_press_started_microseconds,
+                        released_microseconds -
+                            button_press_started_microseconds);
+  } else if (!button_down && !pin_high) {
+    // The press edge was dropped. Start the press now; its release is still
+    // measured against the live pin.
+    button_down = true;
+    button_press_started_microseconds = now_microseconds;
+  }
+  process_click_sequence(now_microseconds);
+}
+
+// True while the button can still produce a click count: an edge or a press
+// loop() has not consumed, an open count, or a pin that has gone LOW since the
+// last drain. Deep sleep must not cut any of those short. A discard only
+// decides classification and a finalized count only gets the BLE keepalive
+// window, so neither holds sleep off.
+static bool button_busy() {
+  return button_edge_head != button_edge_tail || button_down ||
+         click_sequence_count > 0 || digitalRead(pin_button) == LOW;
 }
 
 // Records from a button press and brings the BLE window back up afterwards.
@@ -1198,7 +1519,7 @@ static void record_from_button() {
   if (client_connected) {
     connection_authenticated = false;
     DBG("[ble] disconnecting client for recording\r\n");
-    ble_server->disconnect(ble_server->getConnId());
+    ble_server->disconnect(owning_connection_id);
   }
 
   bool saved = record_and_save();
@@ -1217,6 +1538,26 @@ void setup() {
 #endif
 
   pinMode(pin_button, INPUT_PULLUP);
+  // Counting presses starts before the NVS and LittleFS work below: a tap that
+  // begins and ends during them is never seen by loop()'s 20 ms poll.
+  install_button_interrupt();
+  esp_sleep_wakeup_cause_t wakeup_cause = esp_sleep_get_wakeup_cause();
+  DBG("[sleep] wake cause %d\r\n", (int)wakeup_cause);
+  // The press that woke the pendant started before this code ran, so no edge
+  // exists for it. Seed loop()'s initial state: a press still down started at
+  // boot, and one already released during an EXT0 wake is a completed click.
+  // Interrupts are armed already, so an edge in this race window is reconciled
+  // against the pin by loop() like any other.
+  uint32_t boot_microseconds = (uint32_t)esp_timer_get_time();
+  if (digitalRead(pin_button) == LOW) {
+    button_down = true;
+    button_press_started_microseconds = boot_microseconds;
+  } else if (wakeup_cause == ESP_SLEEP_WAKEUP_EXT0) {
+    DBG("[btn] wake press released during boot\r\n");
+    click_sequence_count = 1;
+    click_sequence_deadline_microseconds =
+        boot_microseconds + click_gap_milliseconds * 1000;
+  }
   // Release the GPIO hold set in enter_deep_sleep() before reconfiguring the
   // pin. If the hold is still active, pinMode() fights the latched state.
   gpio_hold_dis((gpio_num_t)pin_mic_power);
@@ -1229,8 +1570,6 @@ void setup() {
   nvs_flash_init();
 
   configure_button_wakeup();
-  esp_sleep_wakeup_cause_t wakeup_cause = esp_sleep_get_wakeup_cause();
-  DBG("[sleep] wake cause %d\r\n", (int)wakeup_cause);
 
   if (wakeup_cause != ESP_SLEEP_WAKEUP_EXT0 &&
       wakeup_cause != ESP_SLEEP_WAKEUP_EXT1) {
@@ -1239,8 +1578,9 @@ void setup() {
 
   remove_empty_recordings();
 
-  int button = digitalRead(pin_button);
-  if (button == LOW) {
+  // A press still down at boot still records as it always did; the seeded
+  // press start means a release under 400 ms becomes a click instead.
+  if (digitalRead(pin_button) == LOW) {
     record_and_save();
   }
 }
@@ -1284,6 +1624,11 @@ void loop() {
   }
 #endif
 
+  // Consume every edge (and debounce, press and gesture state) before the
+  // press poll, so a press that started a new gesture is split off before
+  // record_from_button() blocks the loop for the recording.
+  process_button_edges();
+
   // prepare_current_file() keeps the handle open for the stream to consume. If
   // the client leaves before asking for it, loop() closes it: only this task
   // may touch the handle, so the disconnect callback must not.
@@ -1309,7 +1654,7 @@ void loop() {
     }
     // Every authenticated command proves the session is alive, so it pushes the
     // hard deadline out. Unauthenticated traffic must never extend it (see
-    // resume_ble_advertising()).
+    // ensure_advertising(), which restarts advertising without touching it).
     hard_sleep_deadline_milliseconds = millis() + 30000;
     if (command == command_request_next) {
       prepare_current_file();
@@ -1398,18 +1743,30 @@ void loop() {
         }
       }
       DBG("[ble] disconnecting after erase\r\n");
-      ble_server->disconnect(ble_server->getConnId());
+      ble_server->disconnect(owning_connection_id);
     }
   }
 
-  if (button_state == HIGH && hard_sleep_deadline_milliseconds != 0 &&
+  // Advertising is restarted here rather than from the connect, disconnect and
+  // recording paths, so none of those has to win a race to hand it back.
+  ensure_advertising();
+
+  // A press or a gesture that can still become a click must not be cut short
+  // by either sleep path. A finalized count is offered for its keepalive
+  // window and neither path may end that early; the hard deadline is still the
+  // absolute bound, because a click is not worth staying awake for.
+  bool click_delivery_pending =
+      pending_click_count > 0 && ble_window_active();
+
+  if (!button_busy() && hard_sleep_deadline_milliseconds != 0 &&
       (long)(millis() - hard_sleep_deadline_milliseconds) >= 0) {
     enter_deep_sleep("hard deadline expired");
   }
 
-  if (sleep_requested ||
-      (!client_connected && command_queue_head == command_queue_tail && button_state == HIGH &&
-       !ble_window_active())) {
+  if (!button_busy() && !click_delivery_pending &&
+      (sleep_requested ||
+       (!client_connected && command_queue_head == command_queue_tail &&
+        !ble_window_active()))) {
     sleep_requested = false;
     enter_deep_sleep("idle");
   }

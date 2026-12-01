@@ -29,14 +29,9 @@ class ActionsViewModel(application: Application) : AndroidViewModel(application)
     private val _clickActions = MutableStateFlow(settings.clickActions)
     val clickActions: StateFlow<Map<Int, Action>> = _clickActions
 
-    // The ring click count that tries to end a call first, 0 for off.
+    // The button click count that tries to end a call first, 0 for off.
     private val _hangUpClickCount = MutableStateFlow(settings.hangUpClickCount)
     val hangUpClickCount: StateFlow<Int> = _hangUpClickCount
-
-    // The click slots only apply to the ring, so the screen hides its section
-    // for the pendant.
-    private val _deviceType = MutableStateFlow(settings.deviceType)
-    val deviceType: StateFlow<String> = _deviceType
 
     // Null means no calendar is chosen, or the chosen one can no longer be read
     // (for example the account was removed). Both read as "None".
@@ -54,7 +49,6 @@ class ActionsViewModel(application: Application) : AndroidViewModel(application)
         _actions.value = settings.actions
         _clickActions.value = settings.clickActions
         _hangUpClickCount.value = settings.hangUpClickCount
-        _deviceType.value = settings.deviceType
         refreshSelectedCalendarName()
     }
 
@@ -101,7 +95,7 @@ class ActionsViewModel(application: Application) : AndroidViewModel(application)
         persist(settings.actions.filterNot { it.id == id })
     }
 
-    /** Binds [action] to a ring click [count], or unbinds it when null. */
+    /** Binds [action] to a button click [count], or unbinds it when null. */
     fun setClickAction(count: Int, action: Action?) {
         val updated = settings.clickActions.toMutableMap()
         if (action == null) updated.remove(count) else updated[count] = action

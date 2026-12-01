@@ -38,7 +38,7 @@
     <string name="actions_media_key_play_pause">Play/pause</string>
     <string name="actions_media_key_next">Next track</string>
     <string name="actions_media_key_previous">Previous track</string>
-    <string name="actions_ring_section_title">Ring button</string>
+    <string name="actions_ring_section_title">Button clicks</string>
     <string name="actions_click_single">Single click</string>
     <string name="actions_click_double">Double click</string>
     <string name="actions_click_triple">Triple click</string>
