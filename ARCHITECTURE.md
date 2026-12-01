@@ -627,7 +627,7 @@ A new recording saved by either sync path posts a "New recording added" notifica
 | `android/.../BootReceiver.kt` | Restarts the sync service after reboot when permissions allow |
 | `android/.../PendantBleManager.kt` | Nordic BLE manager: scan, connect, sync orchestration |
 | `android/.../SyncForegroundService.kt` | Foreground service: runs the pendant loop, the ring loop, or both, pairing handshake, per-file sync, enqueues saved recordings for the pipeline |
-| `android/.../IndexSyncLoop.kt` | Ring path: awaits Bluetooth, collects vendor satellite statuses, persists completed ring audio |
+| `android/.../IndexSyncLoop.kt` | Ring path: awaits Bluetooth, collects vendor satellite statuses, persists completed ring audio (centred, fixed 2x gain with saturation, faded and resampled to 16 kHz by `RingAudioPreprocessor`) |
 | `android/.../TranscriptionClient.kt` | OpenAI, ElevenLabs and Soniox transcription API calls |
 | `android/.../AudioEncoder.kt` | MediaCodec AAC encoder + MediaMuxer → M4A |
 | `android/.../ImaAdpcmDecoder.kt` | Pure-Kotlin ADPCM decoder (must stay in sync with firmware tables) |

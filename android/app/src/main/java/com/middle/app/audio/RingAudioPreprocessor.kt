@@ -4,8 +4,8 @@ import kotlin.math.roundToInt
 
 /**
  * Turns the raw samples of an Index 01 ring collection into signed PCM that is
- * ready to resample and encode. Three things happen here, and the first is the
- * one that matters.
+ * ready to resample and encode. Several things happen here, and the first is
+ * the one that matters.
  *
  * The ring's ADC delivers unsigned 16-bit offset-binary samples. Reading them
  * as signed wraps every value above 32767 to a large negative, which puts a
@@ -18,6 +18,16 @@ import kotlin.math.roundToInt
  * Offset-binary audio also has a large positive mean by construction, so the
  * mean is subtracted to centre the waveform. That is a consequence of the same
  * fact, not a separate defect.
+ *
+ * Centred, the ring's own peaks sit at about half of the 16-bit range: across
+ * 72 recordings measured between October and December 2026 they landed between
+ * roughly 14000 and 17600 in absolute value, whatever the loudness of the
+ * speech. A fixed 2x gain maps that half-scale rail onto full scale, which
+ * closes the ~6 dB gap against the pendant while preserving the level
+ * difference between recordings; deriving a gain per recording was rejected
+ * because it would give quiet and loud speech the same loudness. Peaks above
+ * half scale saturate after doubling, and the clamp below holds them at full
+ * scale rather than letting the narrowing `toShort()` wrap them into a click.
  *
  * Finally a short fade is applied to each end. The waveform begins and ends
  * mid-signal, so the step from the implicit silence before playback to the
@@ -57,12 +67,9 @@ object RingAudioPreprocessor {
         val output = ShortArray(input.size)
         for (index in input.indices) {
             val unsigned = input[index].toInt() and 0xFFFF
-            // The measured range after centring leaves roughly 2x headroom, so
-            // this clamp does not fire on real audio. Centring on the mean
-            // rather than the midpoint means a much louder recording could in
-            // principle exceed the range, so the clamp stays as a genuine
-            // guard against the narrowing `toShort` below wrapping.
-            val centred = (unsigned - mean)
+            // See the KDoc for the measurement behind the gain and the clamp.
+            val amplified = (unsigned - mean) * GAIN
+            val clamped = amplified
                 .coerceIn(Short.MIN_VALUE.toDouble(), Short.MAX_VALUE.toDouble())
 
             // Ramp in over the first fadeLength samples and out over the last,
@@ -75,7 +82,7 @@ object RingAudioPreprocessor {
                     (input.size - 1 - index).toDouble() / fadeLength
                 else -> 1.0
             }
-            output[index] = (centred * fade).roundToInt().toShort()
+            output[index] = (clamped * fade).roundToInt().toShort()
         }
         return output
     }
@@ -83,4 +90,7 @@ object RingAudioPreprocessor {
     // A few milliseconds is long enough to remove the step to silence without
     // audibly shortening the recording.
     private const val FADE_MILLISECONDS = 5.0
+
+    // Maps the ring's half-scale peaks onto full scale; see the KDoc.
+    private const val GAIN = 2.0
 }
