@@ -79,6 +79,10 @@ middle/
 - **Storage**: LittleFS (~3 MB partition, `huge_app.csv`)
 - **Audio**: INMP441 I2S MEMS mic; IMA ADPCM encoding at 16 kHz mono (~4 KB/s)
 - **Concurrency**: FreeRTOS — sampling loop on core 1, flash writer task on core 0
+- **Power**: CPU at 80 MHz (`board_build.f_cpu` in `platformio.ini`), the
+  minimum Bluetooth allows, and BLE transmit power at 0 dBm. Both are set to
+  save battery; the chip is either fully awake or in deep sleep, with no light
+  sleep in between.
 
 ### Android app (`android/`)
 - **Language**: Kotlin 2.2.21 (AGP 8.13.2, Gradle 8.14.3)

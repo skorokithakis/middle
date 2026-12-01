@@ -1115,8 +1115,13 @@ class pairing_callbacks : public BLECharacteristicCallbacks {
 
 static void init_ble() {
   BLEDevice::init("Middle");
-  BLEDevice::setPower(ESP_PWR_LVL_P9, ESP_BLE_PWR_TYPE_ADV);
-  BLEDevice::setPower(ESP_PWR_LVL_P9, ESP_BLE_PWR_TYPE_DEFAULT);
+  // 0 dBm instead of the previous +9 dBm. The pendant is worn within a metre
+  // or two of the phone, so the extra range bought nothing, while the higher
+  // transmit peaks sag a small (80 to 100 mAh) battery that is close to empty.
+  // Raise this again if syncs start failing with the phone in a pocket: the
+  // body absorbs 2.4 GHz well.
+  BLEDevice::setPower(ESP_PWR_LVL_N0, ESP_BLE_PWR_TYPE_ADV);
+  BLEDevice::setPower(ESP_PWR_LVL_N0, ESP_BLE_PWR_TYPE_DEFAULT);
   BLEDevice::setMTU(517);
   ble_server = BLEDevice::createServer();
   ble_server->setCallbacks(new server_callbacks());
