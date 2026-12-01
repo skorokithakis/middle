@@ -238,6 +238,15 @@ static volatile bool client_connected = false;
 static volatile bool connection_authenticated = false;
 static volatile uint16_t pending_recording_count = 0;
 static volatile bool sleep_requested = false;
+// Set on the Arduino task before a loop() recording stops advertising or
+// disconnects a client, read on the NimBLE host task in onDisconnect(). It
+// stays set until that recording's start_ble_if_needed() has run, so the
+// disconnect callback neither resumes advertising while the microphone is
+// capturing nor requests a sleep the recording path then has to undo. A
+// recording must never overlap a connection: loop() cannot refresh File Info
+// while it records, so the phone would read a stale value and could ACK (and
+// the pendant delete) a file it never streamed.
+static volatile bool recording_in_progress = false;
 static bool littlefs_ready = false;
 static bool littlefs_mount_attempted = false;
 static String current_stream_path = "";
@@ -301,7 +310,10 @@ static void configure_button_wakeup() {
   rtc_gpio_pulldown_dis((gpio_num_t)pin_button);
 }
 
-static void enter_deep_sleep() {
+// `reason` only names the caller for the debug log; each caller has a distinct
+// sleep path and the log alone cannot tell which one fired.
+static void enter_deep_sleep(const char *reason) {
+  DBG("[sleep] deep sleep: %s\r\n", reason);
   set_status_led_off();
   if (ble_advertising != nullptr) {
     ble_advertising->stop();
@@ -312,6 +324,11 @@ static void enter_deep_sleep() {
   // the pin floats and the pull-up draws ~1.4 mA continuously.
   gpio_hold_en((gpio_num_t)pin_mic_power);
   gpio_deep_sleep_hold_en();
+#if DEBUG
+  // The UART has no chance to drain once the chip is asleep, so the last lines
+  // (including this one) would otherwise be lost.
+  Serial.flush();
+#endif
   esp_deep_sleep_start();
 }
 
@@ -507,10 +524,68 @@ static void i2s_deinit() {
   }
 }
 
+// Raw I2S statistics, debug builds only. They separate a dead microphone (all
+// zeros, or one slot stuck) from a quiet room, which the PCM8 output alone
+// cannot distinguish. Everything here is compiled out of normal builds so the
+// capture path keeps exactly the same instructions per sample.
+#if DEBUG
+struct i2s_slot_stats {
+  uint32_t words;
+  uint32_t nonzero;
+  int32_t minimum;
+  int32_t maximum;
+};
+
+struct i2s_stats {
+  i2s_slot_stats left;
+  i2s_slot_stats right;
+};
+
+static void i2s_stats_reset(i2s_stats &stats) {
+  stats.left = {0, 0, INT32_MAX, INT32_MIN};
+  stats.right = {0, 0, INT32_MAX, INT32_MIN};
+}
+
+static void i2s_stats_add(i2s_slot_stats &stats, int32_t value) {
+  stats.words++;
+  if (value != 0) {
+    stats.nonzero++;
+  }
+  if (value < stats.minimum) {
+    stats.minimum = value;
+  }
+  if (value > stats.maximum) {
+    stats.maximum = value;
+  }
+}
+
+// Adds every int32 word of one i2s_channel_read() result. In stereo mode the
+// even indices are the left slot (INMP441 data) and the odd the right one.
+static void i2s_stats_add_words(i2s_stats &stats, const int32_t *words,
+                                size_t word_count) {
+  for (size_t i = 0; i + 1 < word_count; i += 2) {
+    i2s_stats_add(stats.left, words[i]);
+    i2s_stats_add(stats.right, words[i + 1]);
+  }
+}
+
+static void i2s_stats_log(const char *stage, const i2s_stats &stats) {
+  DBG("[rec] %s left n=%lu nz=%lu min=%ld max=%ld right n=%lu nz=%lu "
+      "min=%ld max=%ld\r\n",
+      stage, (unsigned long)stats.left.words, (unsigned long)stats.left.nonzero,
+      (long)stats.left.minimum, (long)stats.left.maximum,
+      (unsigned long)stats.right.words, (unsigned long)stats.right.nonzero,
+      (long)stats.right.minimum, (long)stats.right.maximum);
+}
+#endif
+
 static bool record_and_save() {
   bool recording_saved = false;
 
   digitalWrite(pin_mic_power, HIGH);
+  // The mic is powered from a GPIO, so prove the pin is actually driven: a
+  // floating supply would explain digital zeros that the wiring does not.
+  DBG("[rec] mic power pin=%d\r\n", digitalRead(pin_mic_power));
 
   if (!i2s_init()) {
     digitalWrite(pin_mic_power, LOW);
@@ -527,8 +602,10 @@ static bool record_and_save() {
 
     File file = LittleFS.open(filename, FILE_WRITE);
     if (!file) {
+      DBG("[rec] start %s: open failed\r\n", filename);
       break;
     }
+    DBG("[rec] start %s\r\n", filename);
 
     // Reserve space for the sample count header — we'll fill it in after
     // recording finishes, once we know the actual count.
@@ -561,6 +638,10 @@ static bool record_and_save() {
     // transient. In stereo mode each frame is two int32_t values (L+R),
     // so divide by 2 to count mono samples.
     size_t discarded = 0;
+#if DEBUG
+    i2s_stats discard_stats;
+    i2s_stats_reset(discard_stats);
+#endif
     while (discarded < i2s_startup_discard_samples) {
       esp_err_t err = i2s_channel_read(i2s_rx_channel, i2s_buf, sizeof(i2s_buf),
                                        &bytes_read, portMAX_DELAY);
@@ -569,7 +650,16 @@ static bool record_and_save() {
         break;
       }
       discarded += bytes_read / sizeof(int32_t) / 2;
+#if DEBUG
+      i2s_stats_add_words(discard_stats, i2s_buf,
+                          bytes_read / sizeof(int32_t));
+#endif
     }
+#if DEBUG
+    // Shows whether the microphone comes alive during the ~100ms it takes to
+    // discard the startup transient.
+    i2s_stats_log("discard", discard_stats);
+#endif
 
     unsigned long record_start_milliseconds = millis();
     uint32_t sample_count = 0;
@@ -577,6 +667,10 @@ static bool record_and_save() {
     // been written but the high nibble hasn't arrived yet).
     bool nibble_pending = false;
     uint8_t packed_byte = 0;
+#if DEBUG
+    i2s_stats capture_stats;
+    i2s_stats_reset(capture_stats);
+#endif
 
     while (digitalRead(pin_button) == LOW && !writer_error) {
       esp_err_t err = i2s_channel_read(i2s_rx_channel, i2s_buf,
@@ -589,6 +683,10 @@ static bool record_and_save() {
 
       size_t total_samples = bytes_read / sizeof(int32_t);
       for (size_t i = 0; i < total_samples; i += 2) {
+#if DEBUG
+        i2s_stats_add(capture_stats.left, i2s_buf[i]);
+        i2s_stats_add(capture_stats.right, i2s_buf[i + 1]);
+#endif
         // Stereo interleave: even indices are left channel (INMP441 data).
         int16_t sample_16 = (int16_t)(i2s_buf[i] >> 16);
         uint8_t nibble = adpcm_encode_sample(sample_16, encoder_state);
@@ -611,6 +709,10 @@ static bool record_and_save() {
       ring_buffer_push(packed_byte);
     }
 
+#if DEBUG
+    i2s_stats_log("capture", capture_stats);
+#endif
+
     // Signal the writer task to drain remaining data and wait for it.
     writer_active = false;
     while (!writer_done) {
@@ -618,7 +720,11 @@ static bool record_and_save() {
     }
 
     unsigned long duration_milliseconds = millis() - record_start_milliseconds;
+    DBG("[rec] captured %lu ms, %u samples, writer_error=%d\r\n",
+        duration_milliseconds, sample_count, (int)writer_error);
     if (duration_milliseconds < minimum_recording_milliseconds) {
+      DBG("[rec] too short (%lu ms), removed %s\r\n", duration_milliseconds,
+          filename);
       file.close();
       LittleFS.remove(filename);
       break;
@@ -635,9 +741,13 @@ static bool record_and_save() {
     // Seek back and write the actual sample count into the header.
     file.seek(0);
     file.write((uint8_t *)&sample_count, sizeof(sample_count));
+#if DEBUG
+    uint32_t saved_file_size = file.size();
+#endif
     file.close();
 
     recording_saved = true;
+    DBG("[rec] saved %s (%u bytes)\r\n", filename, saved_file_size);
     update_file_count();
   } while (false);
 
@@ -648,9 +758,11 @@ static bool record_and_save() {
   // full the recording loop exits while the button is still held — without
   // this wait the device would deep-sleep and immediately re-wake (the
   // button LOW triggers EXT0), burning battery in a tight reboot loop.
+  DBG("[rec] wait for button release, button=%d\r\n", digitalRead(pin_button));
   while (digitalRead(pin_button) == LOW) {
     delay(20);
   }
+  DBG("[rec] button released\r\n");
 
   return recording_saved;
 }
@@ -692,6 +804,7 @@ static void prepare_current_file() {
 
   current_stream_path = next_recording_path();
   if (current_stream_path.length() == 0) {
+    DBG("[ble] prepare: no file\r\n");
     uint32_t empty = 0;
     file_info_characteristic->setValue(empty);
     return;
@@ -699,6 +812,7 @@ static void prepare_current_file() {
 
   pending_stream_file = LittleFS.open(current_stream_path, FILE_READ);
   if (!pending_stream_file) {
+    DBG("[ble] prepare %s: open failed\r\n", current_stream_path.c_str());
     current_stream_path = "";
     uint32_t empty = 0;
     file_info_characteristic->setValue(empty);
@@ -706,20 +820,39 @@ static void prepare_current_file() {
   }
 
   uint32_t file_size = pending_stream_file.size();
+  DBG("[ble] prepare %s (%u bytes)\r\n", current_stream_path.c_str(),
+      file_size);
   file_info_characteristic->setValue(file_size);
 }
 
 // Streams the file prepared by prepare_current_file() via BLE notifications,
 // then closes the file handle. No-op if no file was prepared.
-static void stream_prepared_file() {
+//
+// Returns true when the button was pressed mid-stream: the caller records at
+// once, and drops the connection itself (see record_from_button()) so every
+// recording follows the same path. The file was never ACKed, so it stays on
+// flash and syncs again in the next session.
+static bool stream_prepared_file() {
   if (!pending_stream_file) {
     DBG("[ble] stream_prepared_file called with no prepared file\r\n");
-    return;
+    return false;
   }
+
+  // The byte counters and the end reason exist only for the debug log; keeping
+  // them out of the normal build avoids per-chunk work on the stream path.
+#if DEBUG
+  uint32_t file_size = pending_stream_file.size();
+  uint32_t bytes_sent = 0;
+  const char *end_reason = "complete";
+#endif
 
   if (!client_connected || ble_server == nullptr) {
     pending_stream_file.close();
-    return;
+#if DEBUG
+    DBG("[ble] stream end: disconnected before start, 0/%u bytes\r\n",
+        file_size);
+#endif
+    return false;
   }
 
   uint16_t connection_id = ble_server->getConnId();
@@ -734,16 +867,50 @@ static void stream_prepared_file() {
     chunk_size = sizeof(chunk);
   }
 
+  bool aborted = false;
   while (pending_stream_file.available() && client_connected) {
+    // A held button must start a recording even though loop() is blocked here
+    // for the whole transfer.
+    if (digitalRead(pin_button) == LOW) {
+      aborted = true;
+      break;
+    }
+
     int bytes_read = pending_stream_file.read(chunk, chunk_size);
     if (bytes_read > 0) {
       if (!send_notification(connection_id, attribute_handle, chunk,
                              bytes_read)) {
+#if DEBUG
+        end_reason = "send failed";
+#endif
         break;
       }
+#if DEBUG
+      bytes_sent += (uint32_t)bytes_read;
+#endif
+      // Sending a chunk proves the session is alive, so a long transfer does
+      // not burn the hard deadline while it runs.
+      hard_sleep_deadline_milliseconds = millis() + 30000;
     }
   }
+#if DEBUG
+  if (aborted) {
+    end_reason = "button";
+  } else if (!client_connected) {
+    end_reason = "disconnected";
+  }
+  DBG("[ble] stream end: %s, %u/%u bytes\r\n", end_reason, bytes_sent,
+      file_size);
+#endif
   pending_stream_file.close();
+
+  if (aborted) {
+    // The connection is left alone here: dropping it (and telling onDisconnect
+    // to stay quiet) is record_from_button()'s job, so a button press that does
+    // not come from a stream takes exactly the same path.
+    DBG("[ble] button pressed during stream, aborting transfer\r\n");
+  }
+  return aborted;
 }
 
 static uint16_t read_battery_millivolts() {
@@ -836,15 +1003,44 @@ static bool nvs_erase_pair_token() {
 
 class server_callbacks : public BLEServerCallbacks {
   void onConnect(BLEServer *server) override {
+    DBG("[ble] connected\r\n");
     client_connected = true;
+    // Advertising was stopped for a recording, but a connection can still
+    // complete in the window before the stop reaches the controller. Refuse it:
+    // a recording that runs with a client attached is exactly what lets a stale
+    // File Info reach the phone, which then ACKs a file it never streamed.
+    if (recording_in_progress) {
+      DBG("[ble] connected during recording, disconnecting\r\n");
+      server->disconnect(server->getConnId());
+    }
   }
 
   void onDisconnect(BLEServer *server) override {
     client_connected = false;
     connection_authenticated = false;
     command_queue_clear();
-    if (pending_stream_file) {
-      pending_stream_file.close();
+    // pending_stream_file and current_stream_path belong to loop(): the file
+    // handle is opened, streamed and closed there, and touching it from this
+    // callback (the NimBLE host task) races the recorder and the ACK handler.
+    // loop() closes a prepared file once client_connected goes false.
+    //
+    // A recording is running (or is about to start) on the Arduino task. It
+    // dropped the link on purpose: advertising must wait until that recording
+    // has finished and loop() calls start_ble_if_needed(), and the recording
+    // path decides itself whether a sleep is still due. The branch name in the
+    // log is the only way to tell which of the three onDisconnect paths ran.
+#if DEBUG
+    const char *branch = "sleep";
+    if (recording_in_progress) {
+      branch = "recording";
+    } else if (pending_recording_count > 0) {
+      branch = "resume-advertising";
+    }
+    DBG("[ble] disconnected files=%u recording=%d branch=%s\r\n",
+        pending_recording_count, recording_in_progress, branch);
+#endif
+    if (recording_in_progress) {
+      return;
     }
     if (pending_recording_count > 0) {
       resume_ble_advertising();
@@ -871,6 +1067,16 @@ class pairing_callbacks : public BLECharacteristicCallbacks {
   }
 
   void onWrite(BLECharacteristic *characteristic) override {
+    // A connection that raced the advertising stop can still write the token.
+    // Never authenticate while the microphone is capturing: loop() cannot
+    // refresh File Info then, so an authenticated REQUEST_NEXT + ACK would
+    // delete a file the phone never streamed.
+    if (recording_in_progress) {
+      DBG("[ble] pairing write during recording, disconnecting\r\n");
+      ble_server->disconnect(ble_server->getConnId());
+      return;
+    }
+
     String value = characteristic->getValue();
     if ((size_t)value.length() != pairing_token_length) {
       DBG("[ble] pairing write wrong length %d, disconnecting\r\n",
@@ -951,6 +1157,8 @@ static bool ble_initialized = false;
 
 static void start_ble_if_needed() {
   update_file_count();
+  DBG("[ble] start_ble_if_needed: %u files, advertising=%d\r\n",
+      pending_recording_count, pending_recording_count > 0);
   if (pending_recording_count > 0) {
     if (!ble_initialized) {
       init_ble();
@@ -961,6 +1169,39 @@ static void start_ble_if_needed() {
     DBG("[bat] Battery: %u mV\r\n", millivolts);
     start_ble_advertising();
   }
+}
+
+// Records from a button press and brings the BLE window back up afterwards.
+//
+// A recording and a BLE connection must never overlap: while loop() records it
+// cannot refresh File Info, so the phone reads a stale value and may ACK (and
+// have the pendant delete) a file it never streamed. Advertising is stopped and
+// any live link is dropped before the microphone starts, then the pendant
+// re-advertises only once the file is saved. The deauthentication happens on
+// this task so a command already in the queue, or one arriving on the dying
+// link, is rejected when loop() pops it.
+//
+// A saved recording clears any pending sleep request because it may have been
+// raised by a disconnect while the recording was in progress; without the
+// clear, loop() would deep sleep right after start_ble_if_needed() and the new
+// recording would wait for another button press.
+static void record_from_button() {
+  recording_in_progress = true;
+  if (ble_advertising != nullptr) {
+    ble_advertising->stop();
+  }
+  if (client_connected) {
+    connection_authenticated = false;
+    DBG("[ble] disconnecting client for recording\r\n");
+    ble_server->disconnect(ble_server->getConnId());
+  }
+
+  bool saved = record_and_save();
+  if (saved) {
+    sleep_requested = false;
+  }
+  start_ble_if_needed();
+  recording_in_progress = false;
 }
 
 void setup() {
@@ -984,10 +1225,11 @@ void setup() {
 
   configure_button_wakeup();
   esp_sleep_wakeup_cause_t wakeup_cause = esp_sleep_get_wakeup_cause();
+  DBG("[sleep] wake cause %d\r\n", (int)wakeup_cause);
 
   if (wakeup_cause != ESP_SLEEP_WAKEUP_EXT0 &&
       wakeup_cause != ESP_SLEEP_WAKEUP_EXT1) {
-    enter_deep_sleep();
+    enter_deep_sleep("boot without button wake");
   }
 
   remove_empty_recordings();
@@ -1002,6 +1244,9 @@ void loop() {
   set_status_led_off();
   static int last_button_state = HIGH;
   static bool initial_ble_check_done = false;
+#if DEBUG
+  static unsigned long last_heartbeat_milliseconds = 0;
+#endif
 
   // After the first recording in setup(), we enter loop with the button
   // already released. Check once whether there are files to sync.
@@ -1011,22 +1256,68 @@ void loop() {
   }
 
   int button_state = digitalRead(pin_button);
+
+  // Sampled at the top of the iteration so a hung loop shows up as a missing
+  // heartbeat rather than a repeated one.
+#if DEBUG
+  if (millis() - last_heartbeat_milliseconds >= 2000) {
+    last_heartbeat_milliseconds = millis();
+    if (hard_sleep_deadline_milliseconds == 0) {
+      DBG("[loop] hb cli=%d auth=%d sleep=%d files=%u ble=%d btn=%d rec=%d "
+          "q=%d deadline=none\r\n",
+          client_connected, connection_authenticated, sleep_requested,
+          pending_recording_count, ble_window_active(), button_state,
+          recording_in_progress, command_queue_head != command_queue_tail);
+    } else {
+      DBG("[loop] hb cli=%d auth=%d sleep=%d files=%u ble=%d btn=%d rec=%d "
+          "q=%d deadline=%ld\r\n",
+          client_connected, connection_authenticated, sleep_requested,
+          pending_recording_count, ble_window_active(), button_state,
+          recording_in_progress, command_queue_head != command_queue_tail,
+          (long)(hard_sleep_deadline_milliseconds - millis()));
+    }
+  }
+#endif
+
+  // prepare_current_file() keeps the handle open for the stream to consume. If
+  // the client leaves before asking for it, loop() closes it: only this task
+  // may touch the handle, so the disconnect callback must not.
+  if (!client_connected && pending_stream_file) {
+    pending_stream_file.close();
+  }
+
   if (button_state != last_button_state) {
     last_button_state = button_state;
     if (button_state == LOW) {
-      record_and_save();
-      start_ble_if_needed();
+      DBG("[btn] pressed\r\n");
+      record_from_button();
     }
   }
 
   uint8_t command;
   while ((command = command_queue_pop()) != 0) {
+    DBG("[ble] command 0x%02x auth=%d\r\n", command,
+        connection_authenticated);
     if (!connection_authenticated) {
       DBG("[ble] command rejected, not authenticated\r\n");
-    } else if (command == command_request_next) {
+      continue;
+    }
+    // Every authenticated command proves the session is alive, so it pushes the
+    // hard deadline out. Unauthenticated traffic must never extend it (see
+    // resume_ble_advertising()).
+    hard_sleep_deadline_milliseconds = millis() + 30000;
+    if (command == command_request_next) {
       prepare_current_file();
     } else if (command == command_start_stream) {
-      stream_prepared_file();
+      if (stream_prepared_file()) {
+        // The press happened after button_state was sampled, so record here
+        // instead of waiting for the next iteration: that stale HIGH would let
+        // the already-expired hard deadline deep sleep the device with the
+        // button still held.
+        last_button_state = LOW;
+        record_from_button();
+        break;
+      }
     } else if (command == command_ack_received) {
 
       // Close any file handle left open by prepare_current_file(). When the
@@ -1108,14 +1399,14 @@ void loop() {
 
   if (button_state == HIGH && hard_sleep_deadline_milliseconds != 0 &&
       (long)(millis() - hard_sleep_deadline_milliseconds) >= 0) {
-    enter_deep_sleep();
+    enter_deep_sleep("hard deadline expired");
   }
 
   if (sleep_requested ||
       (!client_connected && command_queue_head == command_queue_tail && button_state == HIGH &&
        !ble_window_active())) {
     sleep_requested = false;
-    enter_deep_sleep();
+    enter_deep_sleep("idle");
   }
 
   delay(20);

@@ -6,14 +6,12 @@ import android.bluetooth.BluetoothGattCharacteristic
 import android.content.Context
 import android.util.Log
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withTimeout
 import no.nordicsemi.android.ble.BleManager
 import no.nordicsemi.android.ble.data.Data
 import no.nordicsemi.android.ble.ktx.suspend
 import no.nordicsemi.android.ble.observer.ConnectionObserver
-import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -32,19 +30,18 @@ class PendantBleManager(context: Context) : BleManager(context) {
     private var voltageCharacteristic: BluetoothGattCharacteristic? = null
     private var pairingCharacteristic: BluetoothGattCharacteristic? = null
 
-    // Holds the active transfer state so the notification callback (set once per
+    // Holds the attempt in flight so the notification callback (set once per
     // session) can write to whichever file is currently being received.
-    private val activeTransfer = AtomicReference<TransferState?>(null)
+    private val activeTransfer = AtomicReference<FileTransferAttempt?>(null)
 
     init {
-        // Fail the active transfer immediately on disconnect rather than waiting
-        // for the 45s TRANSFER_TOTAL_TIMEOUT_MILLIS to expire. The library calls
-        // onDeviceDisconnected on the main thread; completeExceptionally is thread-safe.
+        // Fail the attempt in flight immediately on disconnect rather than
+        // waiting for the no-data timeout to expire. The library calls
+        // onDeviceDisconnected on the main thread; closing the channel is
+        // thread-safe.
         setConnectionObserver(object : ConnectionObserver {
             override fun onDeviceDisconnected(device: BluetoothDevice, reason: Int) {
-                activeTransfer.get()?.deferred?.completeExceptionally(
-                    IOException("Pendant disconnected during transfer")
-                )
+                activeTransfer.get()?.close(IOException("Pendant disconnected during transfer"))
             }
             override fun onDeviceConnecting(device: BluetoothDevice) = Unit
             override fun onDeviceConnected(device: BluetoothDevice) = Unit
@@ -53,12 +50,6 @@ class PendantBleManager(context: Context) : BleManager(context) {
             override fun onDeviceDisconnecting(device: BluetoothDevice) = Unit
         })
     }
-
-    private data class TransferState(
-        val buffer: ByteArrayOutputStream,
-        val deferred: CompletableDeferred<ByteArray>,
-        val expectedSize: Int,
-    )
 
     override fun isRequiredServiceSupported(gatt: BluetoothGatt): Boolean {
         val service = gatt.getService(SERVICE_UUID) ?: return false
@@ -179,19 +170,20 @@ class PendantBleManager(context: Context) : BleManager(context) {
 
     /**
      * Enables audio data notifications for the session. Must be called once
-     * before the file transfer loop. The notification callback writes to
-     * whichever TransferState is currently active, so it survives across
-     * multiple files without re-toggling the CCCD.
+     * before the file transfer loop. The notification callback hands each chunk
+     * to whichever attempt is currently active, so it survives across multiple
+     * files without re-toggling the CCCD.
      */
     suspend fun enableAudioNotifications() {
         val audioCharacteristic = audioDataCharacteristic
             ?: throw IllegalStateException("Not connected or service not discovered.")
         setNotificationCallback(audioCharacteristic).with { _: BluetoothDevice, data: Data ->
             val chunk = data.value ?: return@with
-            val state = activeTransfer.get() ?: return@with
-            state.buffer.write(chunk)
-            if (state.expectedSize > 0 && state.buffer.size() >= state.expectedSize) {
-                state.deferred.complete(state.buffer.toByteArray())
+            val attempt = activeTransfer.get() ?: return@with
+            if (!attempt.offer(chunk)) {
+                // Only a stream a previous attempt abandoned can still deliver
+                // here; counting those bytes would shift the next file's data.
+                Log.w(TAG, "[SyncDebug] Dropped ${chunk.size} bytes that arrived outside this attempt's stream.")
             }
         }
         withTimeout(GATT_OPERATION_TIMEOUT_MILLIS) { enableNotifications(audioCharacteristic).suspend() }
@@ -208,8 +200,8 @@ class PendantBleManager(context: Context) : BleManager(context) {
     }
 
     /**
-     * Request and download one file from the pendant. Resets the internal
-     * buffer and deferred for each attempt without toggling CCCD — the
+     * Request and download one file from the pendant. Each attempt reassembles
+     * into its own [FileTransferAttempt] without toggling CCCD — the
      * notification subscription is managed at session level by
      * enableAudioNotifications() / disableAudioNotifications().
      *
@@ -217,59 +209,62 @@ class PendantBleManager(context: Context) : BleManager(context) {
      * the file is empty (corrupt or aborted recording).
      */
     suspend fun requestNextFile(): ByteArray? {
-        for (attempt in 1..MAX_FILE_TRANSFER_ATTEMPTS) {
-            if (attempt > 1) {
-                Log.w(TAG, "Retrying file transfer (attempt $attempt/$MAX_FILE_TRANSFER_ATTEMPTS).")
+        for (attemptNumber in 1..MAX_FILE_TRANSFER_ATTEMPTS) {
+            if (attemptNumber > 1) {
+                Log.w(TAG, "Retrying file transfer (attempt $attemptNumber/$MAX_FILE_TRANSFER_ATTEMPTS).")
             }
 
-            val buffer = ByteArrayOutputStream()
-            val transferComplete = CompletableDeferred<ByteArray>()
-            // Publish the fresh state before sending the command so no chunk
-            // can arrive between the command write and the state swap.
-            activeTransfer.set(TransferState(buffer, transferComplete, 0))
+            // A fresh attempt per retry: a chunk the abandoned stream still
+            // delivers lands in the old instance's channel and is discarded, so
+            // it cannot pad the byte count of this attempt.
+            val attempt = FileTransferAttempt()
+            // Publish the attempt before sending the command so no chunk can
+            // arrive between the command write and the state swap. It is not
+            // armed yet, so those chunks are dropped rather than reassembled.
+            activeTransfer.set(attempt)
 
             try {
-                val result = withTimeout(TRANSFER_TOTAL_TIMEOUT_MILLIS) {
-                    writeCommand(COMMAND_REQUEST_NEXT)
+                writeCommand(COMMAND_REQUEST_NEXT)
 
-                    // Brief pause for the pendant to prepare the file info.
-                    kotlinx.coroutines.delay(100)
+                // Brief pause for the pendant to prepare the file info.
+                kotlinx.coroutines.delay(100)
 
-                    val expectedSize = readFileInfo()
-                    Log.d(TAG, "Expecting $expectedSize bytes.")
+                val expectedSize = readFileInfo()
+                Log.d(TAG, "Expecting $expectedSize bytes.")
 
-                    // Empty files are corrupt or aborted recordings; signal null
-                    // so the caller can skip without retrying.
-                    if (expectedSize == 0) {
-                        Log.w(TAG, "File is empty, skipping.")
-                        return@withTimeout null
-                    }
-
-                    // Update expectedSize in the active state so the callback can
-                    // complete the deferred once enough bytes have arrived.
-                    activeTransfer.set(TransferState(buffer, transferComplete, expectedSize))
-
-                    // If chunks arrived before we updated expectedSize, check now.
-                    if (buffer.size() >= expectedSize) {
-                        return@withTimeout buffer.toByteArray().copyOfRange(0, expectedSize)
-                    }
-
-                    // Tell the firmware to begin the notification stream now that
-                    // the GATT read of file_info is complete. Sending this before
-                    // the read would race notifications against the read response.
-                    writeCommand(COMMAND_START_STREAM)
-                    Log.d(TAG, "[SyncDebug] START_STREAM sent.")
-
-                    val data = transferComplete.await()
-                    Log.d(TAG, "[SyncDebug] transferComplete.await() returned ${data.size} bytes received.")
-                    data.copyOfRange(0, expectedSize)
+                // Empty files are corrupt or aborted recordings; signal null
+                // so the caller can skip without retrying.
+                if (expectedSize == 0) {
+                    Log.w(TAG, "File is empty, skipping.")
+                    return null
                 }
-                // null means the file was empty — return immediately without retrying.
-                return result
+
+                attempt.expect(expectedSize)
+
+                // Arm before the write: the firmware's write callback only
+                // queues the command on the NimBLE host task while loop(), on
+                // the Arduino task, can stream the first chunk before the host
+                // task has sent the ATT response. Arming afterwards would drop
+                // that chunk on every retry. Everything received up to here is
+                // still dropped, which covers chunks of an abandoned stream.
+                attempt.arm()
+
+                // Tell the firmware to begin the notification stream now that
+                // the GATT read of file_info is complete. Sending this before
+                // the read would race notifications against the read response.
+                writeCommand(COMMAND_START_STREAM)
+                Log.d(TAG, "[SyncDebug] START_STREAM sent.")
+
+                val data = attempt.receive()
+                Log.d(TAG, "[SyncDebug] Received ${data.size} bytes.")
+                return data
             } catch (exception: Exception) {
                 if (exception is CancellationException && exception !is TimeoutCancellationException) throw exception
-                val expectedSize = activeTransfer.get()?.expectedSize ?: 0
-                Log.w(TAG, "[SyncDebug] Transfer failed: received ${buffer.size()} of $expectedSize bytes. $exception")
+                Log.w(
+                    TAG,
+                    "[SyncDebug] Transfer failed: received ${attempt.receivedByteCount} of " +
+                        "${attempt.expectedSize} bytes. $exception",
+                )
             } finally {
                 activeTransfer.set(null)
             }

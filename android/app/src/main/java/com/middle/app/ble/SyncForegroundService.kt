@@ -11,9 +11,9 @@ import android.bluetooth.le.ScanSettings
 import android.content.Intent
 import android.os.IBinder
 import android.os.ParcelUuid
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
-import com.middle.app.AppVisibility
 import com.middle.app.MainActivity
 import com.middle.app.MiddleApplication
 import com.middle.app.R
@@ -43,16 +43,19 @@ import java.util.Locale
 
 class SyncForegroundService : Service() {
 
-    private data class ScanProfile(
-        val scanMode: Int,
-        val windowMillis: Long,
-        val periodMillis: Long,
-    )
-
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var syncJob: Job? = null
     private var syncLoopJob: Job? = null
+
+    // Written on the main thread and by the scan callback, which the platform
+    // calls on a binder thread.
+    @Volatile
     private var scanning = false
+
+    // elapsedRealtime() of the last scan request this process made, null until
+    // one is made. It outlives a single loop so a restart of the pendant loop
+    // cannot spend quota that the previous one just used.
+    private var lastScanStartMillis: Long? = null
 
     // Set when the selected ring changed while the ring loop was live. The old
     // session can commit an index for the old ring after the setter has reset
@@ -181,18 +184,38 @@ class SyncForegroundService : Service() {
 
     private suspend fun runPendantSyncLoop() {
         updateNotification(getString(R.string.sync_notification_scanning))
-        while (true) {
-            // Skip scan if a sync job is currently active.
-            if (syncJob?.isActive != true) {
-                val profile = currentScanProfile()
-                startScan(profile.scanMode)
-                delay(profile.windowMillis)
-                stopScan()
-                delayUntilNextScan(profile)
-            } else {
-                // Sync is active, wait before checking again.
-                delay(500)
+        try {
+            // One scan stays up for the whole loop. Starting and stopping it
+            // per window spent Android's five-starts-in-30-seconds quota within
+            // 15 seconds and the refusals were silent, so the loop now only
+            // ever reacts to the rules in PendantScanPolicy.
+            while (true) {
+                val now = SystemClock.elapsedRealtime()
+                when (
+                    PendantScanPolicy.decide(
+                        nowMillis = now,
+                        lastStartMillis = lastScanStartMillis,
+                        scanRunning = scanning,
+                        bluetoothOn = isBluetoothEnabled(),
+                    )
+                ) {
+                    PendantScanPolicy.Action.START -> startScan(now)
+                    PendantScanPolicy.Action.STOP_AND_START -> {
+                        stopScan()
+                        startScan(now)
+                    }
+                    PendantScanPolicy.Action.STOP -> stopScan()
+                    PendantScanPolicy.Action.WAIT -> Unit
+                }
+                // Polling rather than sleeping until the next deadline keeps
+                // the age check honest: delay() does not advance while the CPU
+                // is suspended, but elapsedRealtime() does.
+                delay(SCAN_LOOP_POLL_MILLIS)
             }
+        } finally {
+            // The loop owns the scan, so cancelling the loop takes it down even
+            // when the caller did not stop it.
+            stopScan()
         }
     }
 
@@ -293,35 +316,7 @@ class SyncForegroundService : Service() {
         }
     }
 
-    private suspend fun delayUntilNextScan(profile: ScanProfile) {
-        var remaining = profile.periodMillis - profile.windowMillis
-        while (remaining > 0) {
-            if (currentScanProfile() != profile) {
-                return
-            }
-            val step = minOf(remaining, 250L)
-            delay(step)
-            remaining -= step
-        }
-    }
-
-    private fun currentScanProfile(): ScanProfile {
-        if (AppVisibility.isForeground.value) {
-            return ScanProfile(
-                scanMode = ScanSettings.SCAN_MODE_LOW_LATENCY,
-                windowMillis = FOREGROUND_SCAN_WINDOW_MILLIS,
-                periodMillis = FOREGROUND_SCAN_PERIOD_MILLIS,
-            )
-        }
-
-        return ScanProfile(
-            scanMode = ScanSettings.SCAN_MODE_LOW_LATENCY,
-            windowMillis = BACKGROUND_SCAN_WINDOW_MILLIS,
-            periodMillis = BACKGROUND_SCAN_PERIOD_MILLIS,
-        )
-    }
-
-    private fun startScan(scanMode: Int) {
+    private fun startScan(nowMillis: Long) {
         val bluetoothManager = getSystemService(BluetoothManager::class.java)
         val adapter = bluetoothManager?.adapter ?: return
         val scanner = adapter.bluetoothLeScanner ?: return
@@ -338,9 +333,19 @@ class SyncForegroundService : Service() {
                 .build()
         }
 
+        // BALANCED listens 183 ms out of every 730 ms with the screen on or
+        // off for a foreground service, which finds a pendant that advertises
+        // for 10 s well within that window. LOW_LATENCY spends four times the
+        // radio time for no benefit, and LOW_POWER with the screen off listens
+        // only 512 ms in every 10.24 s, which can miss the whole window.
         val scanSettings = ScanSettings.Builder()
-            .setScanMode(scanMode)
+            .setScanMode(ScanSettings.SCAN_MODE_BALANCED)
             .build()
+
+        // The start spends quota the moment it is requested, even when the
+        // platform refuses it silently, so the timestamp is taken before the
+        // call and not after it.
+        lastScanStartMillis = nowMillis
 
         try {
             scanner.startScan(listOf(filter), scanSettings, scanCallback)
@@ -348,19 +353,37 @@ class SyncForegroundService : Service() {
             Log.d(TAG, "BLE scan started.")
         } catch (exception: SecurityException) {
             Log.e(TAG, "BLE scan permission denied: $exception")
+        } catch (exception: IllegalStateException) {
+            // The adapter can turn off between the null checks above and the
+            // call, and the platform then throws instead of returning an error.
+            // Leaving scanning false lets the policy's 30 s rule retry it once
+            // the radio is back.
+            scanning = false
+            Log.e(TAG, "BLE scan unavailable: $exception")
         }
     }
 
+    private fun isBluetoothEnabled(): Boolean =
+        getSystemService(BluetoothManager::class.java)?.adapter?.isEnabled == true
+
     private fun stopScan() {
         if (!scanning) return
+        // Cleared before the platform call: with Bluetooth off the scanner is
+        // null and the platform has already dropped the scan, so returning
+        // early here would leave the loop believing a scan is still up and
+        // never restart it when the radio comes back.
+        scanning = false
         val bluetoothManager = getSystemService(BluetoothManager::class.java)
         val scanner = bluetoothManager?.adapter?.bluetoothLeScanner ?: return
         try {
             scanner.stopScan(scanCallback)
         } catch (exception: SecurityException) {
             Log.e(TAG, "Failed to stop scan: $exception")
+        } catch (exception: IllegalStateException) {
+            // Same race as in startScan: Bluetooth can be off by the time the
+            // stop reaches the platform, which throws rather than returning.
+            Log.e(TAG, "Failed to stop scan: $exception")
         }
-        scanning = false
     }
 
     private val scanCallback = object : ScanCallback() {
@@ -368,17 +391,38 @@ class SyncForegroundService : Service() {
             // A result can still arrive after the scanner was stopped, so ignore
             // it when the ring loop has taken over.
             if (activeDeviceType.value == Settings.DEVICE_TYPE_RING) return
-            // Avoid starting multiple sync jobs simultaneously.
+            // The scan stays up while a sync runs, so a pendant that keeps
+            // advertising during one is ignored rather than starting a second
+            // sync. This also covers the results that keep coming for the few
+            // seconds after the pendant connects.
             if (syncJob?.isActive == true) return
 
             Log.d(TAG, "Found pendant: ${result.device.address}")
-            stopScan()
             syncJob = scope.launch { syncWithDevice(result) }
         }
 
         override fun onScanFailed(errorCode: Int) {
             Log.e(TAG, "BLE scan failed with error code: $errorCode")
-            // The scan loop will naturally retry on the next iteration.
+            // The platform can fail a start that still registered this
+            // callback (SCAN_FAILED_ALREADY_STARTED), and a registration left
+            // behind makes every later start fail the same way. Unregister it
+            // before marking the scan down.
+            val scanner = getSystemService(BluetoothManager::class.java)
+                ?.adapter?.bluetoothLeScanner
+            if (scanner != null) {
+                try {
+                    scanner.stopScan(this)
+                } catch (exception: SecurityException) {
+                    Log.e(TAG, "Failed to unregister failed scan: $exception")
+                } catch (exception: IllegalStateException) {
+                    Log.e(TAG, "Failed to unregister failed scan: $exception")
+                }
+            }
+            // A refused start never reaches this callback, so the only useful
+            // recovery is to treat the scan as down and let the loop start it
+            // again once the minimum start interval allows. This runs on a
+            // binder thread, hence the volatile flag.
+            scanning = false
         }
     }
 

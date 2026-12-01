@@ -39,10 +39,10 @@
 ## test commands
 - Current state: Android unit tests exist under `android/app/src/test/`
   (`ActionTest`, `ActionMatcherTest`, `ActionRunnerTest`, `ClickActionRunnerTest`,
-  `PipelinePolicyTest`, `WebhookClientTest`, `TimeParseClientTest`,
-  `SpotifySearchClientTest`, `RecordingSaverTest`, `SpeechEndpointerTest`,
-  `BatteryVoltageTest`, `RingButtonSequenceTest`); no firmware tests
-  are present.
+  `PipelinePolicyTest`, `PendantScanPolicyTest`, `FileTransferAttemptTest`,
+  `WebhookClientTest`, `TimeParseClientTest`, `SpotifySearchClientTest`,
+  `RecordingSaverTest`, `SpeechEndpointerTest`, `BatteryVoltageTest`,
+  `RingButtonSequenceTest`); no firmware tests are present.
 - Run all Android unit tests (from `android/`): `./gradlew :app:testDebugUnitTest`.
 - Firmware test harness command (if tests are added under PlatformIO):
 - Run all firmware tests: `pio test -e seeed_xiao_esp32s3`.
@@ -94,7 +94,8 @@
 
 ## firmware-specific conventions
 - Maintain current sample rate and file format unless intentionally changing protocol.
-- Recording storage format is raw unsigned PCM8 and is consumed by the Android app.
+- Recording storage format is IMA ADPCM (`.ima`) with a 4-byte little-endian
+  sample-count header, consumed by the Android app.
 - Keep command constants synchronized with the Android app.
 - Any BLE command or characteristic change requires coordinated update in both the firmware and the Android app.
 - Preserve LittleFS path normalization behavior.

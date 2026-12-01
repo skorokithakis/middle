@@ -125,13 +125,22 @@ middle/
 3. Phone writes `REQUEST_NEXT`; firmware opens the file and sets `File Info` but does not stream yet.
 4. Phone waits 100 ms, then reads `File Info` for expected byte count.
 5. Phone writes `START_STREAM`; firmware begins sending the file as BLE notifications.
-6. Phone reassembles chunks until `expected_size` bytes received (120 s total timeout).
+6. Phone reassembles chunks until `expected_size` bytes received. An attempt fails
+   after 10 s without a chunk, counted from `START_STREAM` and then from the last
+   chunk; there is no limit on the total transfer time.
 7. Phone writes `ACK_RECEIVED`; firmware deletes the file from flash.
 8. Repeat for each file.
 9. Phone writes `SYNC_DONE` when all files are done.
 
-**Retry**: up to 3 attempts per file on timeout; firmware retries each notification
-up to 200 times (5 ms delay) on mbuf exhaustion.
+**Retry**: up to 3 attempts per file, each on the same connection. An attempt
+drops every chunk that arrives before it writes `START_STREAM`, so a chunk still
+in flight from the abandoned stream is not counted into the next attempt. Arming
+before the write does not prove that every chunk received afterwards belongs to
+the new attempt; it only stops the first chunk of the new stream from being lost
+to the command's ATT response.
+Firmware retries each notification up to 200 times (5 ms delay) on mbuf
+exhaustion and then ends the stream silently, which is why silence has to be the
+failure signal.
 
 ---
 
@@ -486,7 +495,8 @@ the same click every session.
 
 ```
 [Deep sleep, ~7µA] → button press (ext0 wakeup)
-  → if button LOW: record IMA ADPCM to LittleFS
+  → if button LOW: stop advertising, deauthenticate and drop any client, then
+    record IMA ADPCM to LittleFS
   → if duration < 1000ms: discard (sync-only tap)
   → start BLE advertising (10 s window, 30 s hard deadline)
     → phone connects → sync all pending files → ACK → delete from flash
@@ -494,8 +504,36 @@ the same click every session.
   → deep sleep
 ```
 
-**Battery reading**: 10-sample average via ADC on pin 1, through a 2× voltage
-divider. Non-linear correction applied: `factor = 13020 − 65 × raw_mV / 100`.
+The 30 s hard deadline is refreshed at advertising start, at token accept, for
+every authenticated command `loop()` processes, and after every chunk sent
+during a stream. A session is therefore cut only after 30 s without real
+activity, instead of between two commands of a long sync. Unauthenticated
+activity never extends it (`resume_ble_advertising()` deliberately leaves both
+timers alone).
+
+A recording never overlaps a BLE connection. When `loop()` starts a recording
+(a button edge, or the button press that abandoned a stream) it stops
+advertising, clears `connection_authenticated` on the Arduino task so a command
+already queued or arriving on the dying link is rejected when `loop()` pops it,
+and disconnects the client. `recording_in_progress` is set before that teardown,
+so `onDisconnect()` neither resumes advertising nor requests a sleep; it is
+cleared only after `start_ble_if_needed()` has run once the file is saved. Both
+rules exist because `loop()` cannot refresh File Info while it records: a phone
+that stayed connected read a stale File Info and could ACK a value of 0, which
+made the pendant delete a file it had never streamed, and re-advertising while
+still connected let the phone reuse the link, so the pendant never saw a
+disconnect and never slept. The cost is that an ACK lost to the disconnect now
+leaves the file on flash and the phone syncs it twice, which is accepted.
+
+An abandoned transfer is not ACKed, so the file stays on flash and syncs again
+in the next session. A saved recording clears any pending sleep request,
+including one raised by a disconnect that happened while the recording was in
+progress. Without that, `loop()` would deep sleep right after
+`start_ble_if_needed()` and the new recording would wait for another button
+press.
+
+**Battery reading**: 10-sample average via ADC on pin 3 (GPIO3), through a 2×
+voltage divider. Non-linear correction applied: `factor = 13020 − 65 × raw_mV / 100`.
 
 ---
 
@@ -625,9 +663,16 @@ pio check -e esp32-s3-devkitc-1        # static analysis
 - **`backgroundSyncEnabled` setting is stored but not enforced**: `Settings.kt`
   exposes the toggle and `SettingsScreen.kt` renders it, but
   `SyncForegroundService` does not read it — the service always scans regardless
-  of the toggle value. Both foreground and background scan profiles use
-  `SCAN_MODE_LOW_LATENCY`; the only difference is the period (3 s foreground,
-  3 s background — currently identical). Constants live in `BleConstants.kt`.
+  of the toggle value. The pendant loop keeps one `SCAN_MODE_BALANCED` scan
+  running instead of cycling a scan window, because Android allows an app five
+  scan starts in 30 seconds and silently refuses the rest (the refusal never
+  reaches `onScanFailed`). `PendantScanPolicy` therefore starts a scan no
+  sooner than 30 s after the previous start and restarts it once it is 8
+  minutes old, since Android 14+ downgrades a filtered scan to
+  `SCAN_MODE_LOW_POWER` after 10 minutes. The loop polls
+  `SystemClock.elapsedRealtime()` rather than sleeping until a deadline, because
+  a coroutine delay does not advance while the CPU is suspended. Constants live
+  in `BleConstants.kt`.
 - **ExoPlayer dependency is declared but unused**: `media3-exoplayer:1.2.1` is in
   `build.gradle.kts` but playback uses `MediaPlayer` directly in
   `RecordingsViewModel.kt`.
