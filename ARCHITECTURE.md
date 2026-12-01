@@ -210,9 +210,12 @@ Key details:
   parked offline is let through once it has been offline for the 30-minute cap,
   so a wrong offline signal cannot hold it forever.
 - Error classes: transcription errors are transient (retry), auth (401/403,
-  skips the rest of this pass), or bad-file (400/413/415/422, drops the job);
-  webhook responses are success, drop (4xx except 408/429), or retry. Nothing
-  is abandoned except transcription bad-file and webhook 4xx.
+  skips the rest of this pass), or bad-file (400/413/415/422, drops the job).
+  A blank transcript from any provider is no-speech: the job is dropped with an
+  info line in the in-app log and no transcript is saved; manual retry still
+  re-queues it. A missing text field or unparseable JSON stays transient.
+  Webhook responses are success, drop (4xx except 408/429), or retry. Nothing
+  is abandoned except transcription bad-file, no-speech and webhook 4xx.
 - The transcription provider is read from Settings for every attempt: OpenAI
   (`gpt-4o-transcribe`) and ElevenLabs (`scribe_v2`) return the text in the POST
   response. Soniox (`stt-async-v6`) uploads the audio, polls the job once a

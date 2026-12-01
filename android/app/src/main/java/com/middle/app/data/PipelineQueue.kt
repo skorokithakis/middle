@@ -346,6 +346,22 @@ class PipelineQueue(
                 deleteJob(job.filename)
                 AttemptResult.BAD_FILE
             }
+            TranscriptionOutcome.NO_SPEECH -> {
+                // No transcript is saved: actions would run against an empty
+                // string, and a broad pattern could fire on silence. Manual
+                // retry still re-queues the recording.
+                val stillQueued = synchronized(lock) {
+                    jobFile(job.filename).exists() && recordingFile(job.filename) != null
+                }
+                if (!stillQueued) {
+                    Log.d(TAG, "Dropping no-speech result for ${job.filename}: job or recording is gone")
+                    return AttemptResult.DROPPED
+                }
+                WebhookLog.info("No speech in ${job.filename}")
+                Log.i(TAG, "No speech in ${job.filename}; dropping transcribe job")
+                deleteJob(job.filename)
+                AttemptResult.DROPPED
+            }
             TranscriptionOutcome.AUTH -> {
                 bumpAttempt(job.filename)
                 WebhookLog.error("Transcription auth failed for ${job.filename}: ${describe(result)}")
@@ -780,6 +796,7 @@ class PipelineQueue(
         is TranscriptionResult.NetworkError ->
             "${result.exception::class.simpleName}: ${result.exception.message}"
         is TranscriptionResult.ParseError -> result.message
+        is TranscriptionResult.NoSpeech -> "no speech"
     }
 
     private class BackoffState(

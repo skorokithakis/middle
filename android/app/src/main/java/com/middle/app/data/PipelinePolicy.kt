@@ -26,6 +26,7 @@ object PipelinePolicy {
         is TranscriptionResult.Success -> TranscriptionOutcome.SUCCESS
         is TranscriptionResult.NetworkError -> TranscriptionOutcome.TRANSIENT
         is TranscriptionResult.ParseError -> TranscriptionOutcome.TRANSIENT
+        is TranscriptionResult.NoSpeech -> TranscriptionOutcome.NO_SPEECH
         is TranscriptionResult.HttpError -> when (result.code) {
             401, 403 -> TranscriptionOutcome.AUTH
             400, 413, 415, 422 -> TranscriptionOutcome.BAD_FILE
@@ -52,6 +53,7 @@ enum class TranscriptionOutcome {
     TRANSIENT,
     AUTH,
     BAD_FILE,
+    NO_SPEECH,
 }
 
 enum class WebhookOutcome {

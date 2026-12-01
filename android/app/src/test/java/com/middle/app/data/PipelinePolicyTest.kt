@@ -37,6 +37,12 @@ class PipelinePolicyTest {
             TranscriptionOutcome.TRANSIENT,
             PipelinePolicy.classifyTranscription(TranscriptionResult.ParseError("bad json")),
         )
+        // A blank transcript must not be retried: the same audio returns the
+        // same blank text forever.
+        assertEquals(
+            TranscriptionOutcome.NO_SPEECH,
+            PipelinePolicy.classifyTranscription(TranscriptionResult.NoSpeech),
+        )
         assertEquals(
             TranscriptionOutcome.AUTH,
             PipelinePolicy.classifyTranscription(TranscriptionResult.HttpError(401, "")),

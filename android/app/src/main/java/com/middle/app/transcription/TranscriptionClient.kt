@@ -19,6 +19,13 @@ sealed class TranscriptionResult {
     data class HttpError(val code: Int, val body: String) : TranscriptionResult()
     data class NetworkError(val exception: Exception) : TranscriptionResult()
     data class ParseError(val message: String) : TranscriptionResult()
+
+    /**
+     * The provider answered with a blank transcript. This is a final answer
+     * (silence or no words), not a failure: retrying the same audio returns the
+     * same blank text and only spends another request.
+     */
+    data object NoSpeech : TranscriptionResult()
 }
 
 class TranscriptionClient(
@@ -218,8 +225,7 @@ class TranscriptionClient(
             return when (transcript) {
                 is SonioxResponse.Failure -> transcript.result
                 // An empty transcript is a blank text field, which the shared
-                // parser treats as a parse failure exactly like the other
-                // providers do.
+                // parser reports as NoSpeech exactly like the other providers.
                 is SonioxResponse.Json ->
                     parseTranscriptText(transcript.body.toString(), "Soniox")
             }
@@ -373,13 +379,13 @@ class TranscriptionClient(
                     val message = "Transcription response missing text field ($providerDisplayName): $body"
                     Log.e(TAG, message)
                     WebhookLog.error(message)
-                    null
+                    return TranscriptionResult.ParseError(
+                        "Transcription response missing text field ($providerDisplayName)",
+                    )
                 }
-            }?.takeIf { it.isNotBlank() }
-            if (text == null) {
-                TranscriptionResult.ParseError(
-                    "Transcription response missing text field ($providerDisplayName)",
-                )
+            }
+            if (text.isBlank()) {
+                TranscriptionResult.NoSpeech
             } else {
                 TranscriptionResult.Success(text)
             }
