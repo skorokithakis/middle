@@ -21,9 +21,9 @@ middle/
 │       │   ├── IndexSyncLoop.kt        # Drives the vendor library for the Index 01 ring
 │       │   └── SyncForegroundService.kt# Foreground service keeping BLE sync alive in background
 │       ├── data/         # Recordings, actions, webhook client, pipeline queue, settings
-│       │   ├── Action.kt               # Action data class + ALARM/CALENDAR/WEBHOOK/FAKE_CALL/PLAY_MEDIA/MEDIA_KEY/HANG_UP/TAKE_PHOTO enum; list persisted as one JSON array string, click actions as one JSON object
+│       │   ├── Action.kt               # Action data class + ALARM/CALENDAR/WEBHOOK/FAKE_CALL/PLAY_MEDIA/MEDIA_KEY/HANG_UP/TAKE_PHOTO/VOICE_ASSISTANT enum; list persisted as one JSON array string, click actions as one JSON object
 │       │   ├── ActionMatcher.kt        # Pure ordered pattern/rest rules, no time parsing (unit tested)
-│       │   ├── ActionRunner.kt         # Runs ALARM/CALENDAR/FAKE_CALL/PLAY_MEDIA/MEDIA_KEY/HANG_UP/TAKE_PHOTO hits: time-parse, clock app, calendar write, Telecom fake call or call end, Spotify Web API search, media transport key or photo capture
+│       │   ├── ActionRunner.kt         # Runs ALARM/CALENDAR/FAKE_CALL/PLAY_MEDIA/MEDIA_KEY/HANG_UP/TAKE_PHOTO/VOICE_ASSISTANT hits: time-parse, clock app, calendar write, Telecom fake call or call end, Spotify Web API search, media transport key, photo capture or voice assistant
 │       │   ├── ClickActionRunner.kt    # Runs the action bound to a button click count (one best-effort attempt, no queueing)
 │       │   ├── PipelineQueue.kt        # Durable transcribe-then-webhook jobs; runs the action phase after a transcription
 │       │   ├── PipelinePolicy.kt       # Pure backoff/outcome rules (unit tested)
@@ -252,12 +252,13 @@ Key details:
 
 Actions are user-defined rules that run once against a transcript after it is
 produced, before any webhook delivery. `Action.kt` is the data class and the
-`ALARM`/`CALENDAR`/`WEBHOOK`/`FAKE_CALL`/`PLAY_MEDIA`/`MEDIA_KEY`/`HANG_UP`/`TAKE_PHOTO`
+`ALARM`/`CALENDAR`/`WEBHOOK`/`FAKE_CALL`/`PLAY_MEDIA`/`MEDIA_KEY`/`HANG_UP`/`TAKE_PHOTO`/`VOICE_ASSISTANT`
 enum,
 `ActionMatcher.kt` holds the pure ordered matching rules (unit-tested by
 `ActionMatcherTest.kt`; `ActionTest.kt` covers JSON parsing and
 round-tripping), `ActionRunner.kt` performs the
-ALARM/CALENDAR/FAKE_CALL/PLAY_MEDIA/MEDIA_KEY/HANG_UP/TAKE_PHOTO side effects
+ALARM/CALENDAR/FAKE_CALL/PLAY_MEDIA/MEDIA_KEY/HANG_UP/TAKE_PHOTO/VOICE_ASSISTANT
+side effects
 (unit-tested by
 `ActionRunnerTest.kt`), and `TimeParseClient.kt` asks the model for a time
 (unit-tested by `TimeParseClientTest.kt`). A separate `ClickActionRunner.kt`
@@ -379,6 +380,21 @@ Key details:
   turn-screen-on, posts a success notification (or an info notification on
   failure), and always finishes, including after a 15 s timeout. Failures log
   under `[action]` and through `WebhookLog`.
+- A VOICE_ASSISTANT starts the phone's voice assistant with an implicit
+  `Intent.ACTION_VOICE_COMMAND` carrying `FLAG_ACTIVITY_NEW_TASK`, exactly as a
+  Bluetooth headset sends it: no package and no chooser filtering, so Android's
+  own chooser (with its "Always" option) decides, and Middle's `AssistActivity`
+  competes like any other assistant. Starting it from the background needs the
+  overlay permission; without it a tap-to-open-assistant notification carries
+  the same intent, so the tap opens whatever the system resolves for it (the
+  user's chosen assistant, or the system chooser, which may include Middle's
+  `AssistActivity`) rather than Middle's main screen, and a failure after that
+  tap happens outside the app and is not reported. A missing handler
+  (`ActivityNotFoundException`) or a refusal (`SecurityException`) on the direct
+  background start logs under `[action]`, logs through `WebhookLog`, posts an
+  info notification and counts as no result. The type is offered only as a
+  button click choice, never as a transcript action, so it has no default
+  pattern.
 - The clock app is only started when the app can draw overlays. Without
   `SYSTEM_ALERT_WINDOW` the alarm is posted as a notification the user taps;
   `ActionsScreen.kt` shows a card to grant it. The alarm intent needs
@@ -389,11 +405,15 @@ Key details:
   requested from the Actions screen when the action is added or a hang-up click
   count is picked.
 - All action notifications use the `middle_actions` channel. Successes, the
-  tap-to-set alarm, tap-to-play media and tap-to-take-photo use ID 5 so a later
-  result replaces the pending one; failures and other info use ID 6 so they
-  cannot replace it. The tap-to-set alarm, tap-to-play media and
-  tap-to-take-photo are the only notifications that do not open the app — every
-  other one opens the app.
+  tap-to-set alarm, tap-to-play media, tap-to-take-photo and
+  tap-to-open-assistant use ID 5 so a later result replaces the pending one;
+  failures and other info use ID 6 so they cannot replace it. Failures and other
+  info open the app's main screen when tapped; the tap-to-set alarm,
+  tap-to-play media and tap-to-take-photo re-send their own intent instead, and
+  the tap-to-open-assistant re-sends `ACTION_VOICE_COMMAND`, so it opens whatever
+  the system resolves for it (the user's chosen assistant, or the system chooser,
+  which may include Middle's `AssistActivity`) rather than Middle's main screen.
+  A failure after that tap happens outside the app and is not reported.
 - The legacy global webhook settings are migrated into a catch-all WEBHOOK
   action (`pattern = ".*"`, `stop = false`) by
   `Settings.migrateGlobalWebhookToAction()`. A non-empty legacy URL migrates
@@ -530,8 +550,8 @@ The runner reads the bound action and:
   `$rest` both empty and the action's body template (or the default). There is no
   queueing and no retry; a blank URL is logged and skipped. The outcome is logged
   through `WebhookLog`.
-- `FAKE_CALL` / `MEDIA_KEY` / `TAKE_PHOTO`: run directly through `ActionRunner`
-  with an empty transcript.
+- `FAKE_CALL` / `MEDIA_KEY` / `TAKE_PHOTO` / `VOICE_ASSISTANT`: run directly
+  through `ActionRunner` with an empty transcript.
 - `ALARM` / `CALENDAR` / `PLAY_MEDIA`: logged and ignored because a click has no
   transcript; the click-action UI never offers them.
 - `HANG_UP`: logged and ignored; hang up is a setting now. A HANG_UP bound to a
@@ -721,7 +741,7 @@ voltage divider. Non-linear correction applied: `factor = 13020 − 65 × raw_mV
 | Screen | Route | Description |
 |---|---|---|
 | Recordings | `recordings` | List of synced recordings (newest first). Each card shows timestamp, duration, transcript preview (3 lines), and play/share/delete/retry-pipeline buttons. A header card always shows the sync status and battery voltage: one line for the pendant, one fixed `Index` line for the ring, or both lines in Both mode. A hold-to-record mic button saves a phone voice note through the same transcribe/webhook pipeline (no new-recording notification). |
-| Actions | `actions` | Ordered list of actions. Each card has a type label, enable toggle, editable pattern, a "stop after this action" switch, move up/down and delete; webhook cards add URL and body template fields, and fake-call cards add caller name/number fields, a multiline message field (prefilled with filler lines), a contact picker and a hint with a button to open the phone app's Calling accounts settings. Top bar adds an alarm, reminder, webhook, fake-call, play-media, hang-up or take-photo action; adding a hang-up action or picking a non-Off hang-up click count asks for the `ANSWER_PHONE_CALLS` permission, and adding or binding a take-photo action asks for `CAMERA` (plus `WRITE_EXTERNAL_STORAGE` on Android 9 and below). The Button clicks section binds each of the 1/2/3 clicks to an action and offers a "Hang up calls with" Off/1/2/3 dropdown as the separate hang-up override. It is shown for every device type, because the pendant and the ring share the slots. A calendar row picks the calendar for reminders, and a card is shown when the overlay permission is missing. |
+| Actions | `actions` | Ordered list of actions. Each card has a type label, enable toggle, editable pattern, a "stop after this action" switch, move up/down and delete; webhook cards add URL and body template fields, and fake-call cards add caller name/number fields, a multiline message field (prefilled with filler lines), a contact picker and a hint with a button to open the phone app's Calling accounts settings. Top bar adds an alarm, reminder, webhook, fake-call, play-media, hang-up or take-photo action; adding a hang-up action or picking a non-Off hang-up click count asks for the `ANSWER_PHONE_CALLS` permission, and adding or binding a take-photo action asks for `CAMERA` (plus `WRITE_EXTERNAL_STORAGE` on Android 9 and below). The Button clicks section binds each of the 1/2/3 clicks to an action (nothing, play/pause, next or previous track, fake call, webhook, take photo or voice assistant) and offers a "Hang up calls with" Off/1/2/3 dropdown as the separate hang-up override. It is shown for every device type, because the pendant and the ring share the slots. A calendar row picks the calendar for reminders, and a card is shown when the overlay permission is missing. |
 | Log | `log` | Monospace pipeline and webhook delivery log (last 50 entries, errors in red). |
 | Settings | `settings` | Sync device choice (pendant, ring or both) with a bonded-ring picker when the ring is included, transcription provider and its API key (masked), Spotify Client ID and Client Secret (masked), background sync toggle, transcription toggle, pairing token and unpair, settings backup export/import, and a link to the system's digital-assistant picker. |
 | Assistant | `ASSIST` / `VOICE_COMMAND` | Not a nav route: a dialog-style card shown when the system assistant is triggered (long-press power). Shows "Listening…" and elapsed time with a Stop button; Silero VAD ends the recording when the speaker stops, then it saves through the same pipeline. Has no launcher icon and is excluded from recents. |

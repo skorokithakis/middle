@@ -14,6 +14,7 @@ enum class ActionType {
     MEDIA_KEY,
     HANG_UP,
     TAKE_PHOTO,
+    VOICE_ASSISTANT,
 }
 
 /** The transport key a MEDIA_KEY action sends to the system. */

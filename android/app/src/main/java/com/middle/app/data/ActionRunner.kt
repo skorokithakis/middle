@@ -39,8 +39,8 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 /**
- * Executes an ALARM, CALENDAR, FAKE_CALL, PLAY_MEDIA, MEDIA_KEY, HANG_UP or
- * TAKE_PHOTO [ActionHit] against the system.
+ * Executes an ALARM, CALENDAR, FAKE_CALL, PLAY_MEDIA, MEDIA_KEY, HANG_UP,
+ * TAKE_PHOTO or VOICE_ASSISTANT [ActionHit] against the system.
  *
  * [run] blocks while it calls the time parser and writes to a provider, so the
  * caller runs it on [kotlinx.coroutines.Dispatchers.IO]. It returns true only
@@ -53,8 +53,13 @@ import java.util.Locale
  * [MiddleApplication.ACTIONS_NOTIFICATION_ID] so a later result replaces the
  * pending one; failures use
  * [MiddleApplication.ACTIONS_INFO_NOTIFICATION_ID] so they cannot replace it.
- * The tap-to-set alarm, tap-to-play media and tap-to-take-photo are the only
- * notifications that do not open the app.
+ * Failures and other info open the app's main screen when tapped. The
+ * tap-to-set alarm, tap-to-play media and tap-to-take-photo re-send their own
+ * intent instead, and the tap-to-open-assistant re-sends ACTION_VOICE_COMMAND,
+ * so it opens whatever the system resolves for it — the user's chosen
+ * assistant, or the system chooser, which may list Middle's AssistActivity —
+ * not Middle's main screen. Anything that fails after that tap is outside this
+ * app and is not reported.
  */
 class ActionRunner(context: Context) {
 
@@ -89,6 +94,7 @@ class ActionRunner(context: Context) {
             ActionType.MEDIA_KEY -> runMediaKey(hit.action)
             ActionType.HANG_UP -> runHangUp()
             ActionType.TAKE_PHOTO -> runTakePhoto()
+            ActionType.VOICE_ASSISTANT -> runVoiceAssistant()
         }
     }
 
@@ -449,6 +455,52 @@ class ActionRunner(context: Context) {
         postTapNotification(
             intent,
             appContext.getString(R.string.take_photo_tap_notification_text),
+        )
+        return true
+    }
+
+    /**
+     * Opens the phone's voice assistant the way a Bluetooth headset does: an
+     * implicit [Intent.ACTION_VOICE_COMMAND] with a new task and nothing else.
+     * No package is set and no chooser is filtered on purpose — Android's own
+     * chooser (including its "Always" option) decides the assistant, exactly as
+     * it does when headphones send the command. Naming Middle's
+     * [com.middle.app.AssistActivity] here would force Middle on a user who
+     * picked another assistant. Starting an activity from the background needs
+     * the overlay permission; without it the command is offered as a
+     * notification the user taps. The tap re-sends this same intent, so the
+     * system resolves it then — the user's chosen assistant, or the chooser,
+     * which may include Middle's AssistActivity — rather than Middle's main
+     * screen, and anything that fails after the tap is outside this app and is
+     * not reported.
+     */
+    private fun runVoiceAssistant(): Boolean {
+        val intent = Intent(Intent.ACTION_VOICE_COMMAND).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+
+        // Starting an activity from the background needs the overlay permission.
+        // Without it the assistant is offered as a notification the user taps.
+        if (android.provider.Settings.canDrawOverlays(appContext)) {
+            try {
+                appContext.startActivity(intent)
+            } catch (exception: ActivityNotFoundException) {
+                Log.w(TAG, "[action] no app accepted the voice command", exception)
+                WebhookLog.error("Voice assistant failed: no app accepts ACTION_VOICE_COMMAND")
+                postInfoNotification(appContext.getString(R.string.voice_assistant_failed_notification_text))
+                return false
+            } catch (exception: SecurityException) {
+                Log.w(TAG, "[action] the voice assistant was refused", exception)
+                WebhookLog.error("Voice assistant failed: the activity was refused")
+                postInfoNotification(appContext.getString(R.string.voice_assistant_failed_notification_text))
+                return false
+            }
+            return true
+        }
+
+        postTapNotification(
+            intent,
+            appContext.getString(R.string.voice_assistant_tap_notification_text),
         )
         return true
     }

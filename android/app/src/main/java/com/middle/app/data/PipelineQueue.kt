@@ -410,9 +410,9 @@ class PipelineQueue(
     /**
      * Runs the ordered plan against [transcript] and returns the WEBHOOK action
      * ids to deliver, in order. ALARM/CALENDAR/FAKE_CALL/PLAY_MEDIA/MEDIA_KEY/
-     * HANG_UP/TAKE_PHOTO hits go through [ActionRunner]; when such a `stop` hit
-     * produces nothing, evaluation resumes after it, because the matcher applies
-     * `stop` optimistically.
+     * HANG_UP/TAKE_PHOTO/VOICE_ASSISTANT hits go through [ActionRunner]; when
+     * such a `stop` hit produces nothing, evaluation resumes after it, because
+     * the matcher applies `stop` optimistically.
      */
     private fun runActions(transcript: String, actions: List<Action>): List<String> {
         val runner = ActionRunner(appContext)
@@ -430,7 +430,7 @@ class PipelineQueue(
                     ActionType.WEBHOOK -> webhookActionIds.add(hit.action.id)
                     ActionType.ALARM, ActionType.CALENDAR, ActionType.FAKE_CALL,
                     ActionType.PLAY_MEDIA, ActionType.MEDIA_KEY, ActionType.HANG_UP,
-                    ActionType.TAKE_PHOTO -> {
+                    ActionType.TAKE_PHOTO, ActionType.VOICE_ASSISTANT -> {
                         // A runner crash on one hit must not abort the whole
                         // plan: treat it as producing nothing so the ids already
                         // collected still get delivered and later hits run. The

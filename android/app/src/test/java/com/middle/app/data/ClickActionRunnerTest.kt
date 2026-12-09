@@ -102,6 +102,18 @@ class ClickActionRunnerTest {
     }
 
     @Test
+    fun voiceAssistantRunsThroughActionRunnerWithEmptyTranscript() {
+        val action = action("a1", ActionType.VOICE_ASSISTANT)
+
+        runner(mapOf(1 to action)).run(1)
+
+        assertEquals(1, runCalls)
+        assertEquals(action, capturedHit?.action)
+        assertEquals("", capturedHit?.rest)
+        assertEquals(0, capturedHit?.index)
+    }
+
+    @Test
     fun staleHangUpClickActionIsIgnored() {
         // A HANG_UP bound to a click slot by an earlier build is logged and
         // ignored; hang up is a setting now.

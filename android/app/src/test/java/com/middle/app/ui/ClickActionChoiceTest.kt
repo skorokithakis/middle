@@ -38,6 +38,7 @@ class ClickActionChoiceTest {
             ClickChoice.FAKE_CALL to ActionType.FAKE_CALL,
             ClickChoice.WEBHOOK to ActionType.WEBHOOK,
             ClickChoice.TAKE_PHOTO to ActionType.TAKE_PHOTO,
+            ClickChoice.VOICE_ASSISTANT to ActionType.VOICE_ASSISTANT,
         )
         for ((choice, type) in cases) {
             val action = requireNotNull(actionForClickChoice(null, choice))
@@ -49,7 +50,7 @@ class ClickActionChoiceTest {
     @Test
     fun everyClickActionIsEnabledAndHasNoPatternOrStop() {
         val actions = ClickChoice.entries.mapNotNull { actionForClickChoice(null, it) }
-        assertEquals(6, actions.size)
+        assertEquals(7, actions.size)
         for (action in actions) {
             assertTrue(action.enabled)
             assertEquals("", action.pattern)
@@ -94,6 +95,17 @@ class ClickActionChoiceTest {
             actionForClickChoice(null, ClickChoice.WEBHOOK, fakeCallMessage = "Filler line"),
         )
         assertEquals("", webhook.message)
+    }
+
+    @Test
+    fun voiceAssistantIsAClickOnlyChoice() {
+        // It has no transcript to match, so the add menu must not offer it.
+        assertEquals(
+            ActionType.VOICE_ASSISTANT,
+            requireNotNull(actionForClickChoice(null, ClickChoice.VOICE_ASSISTANT)).type,
+        )
+        assertFalse(ActionType.VOICE_ASSISTANT in ADD_ACTION_TYPES)
+        assertTrue(ActionType.TAKE_PHOTO in ADD_ACTION_TYPES)
     }
 
     @Test

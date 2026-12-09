@@ -77,6 +77,10 @@ class ClickActionRunner(
                     WebhookLog.info("Button click $clickCount: running TAKE_PHOTO")
                     runAction(ActionHit(bound, rest = "", index = 0))
                 }
+                ActionType.VOICE_ASSISTANT -> {
+                    WebhookLog.info("Button click $clickCount: running VOICE_ASSISTANT")
+                    runAction(ActionHit(bound, rest = "", index = 0))
+                }
                 ActionType.ALARM, ActionType.CALENDAR, ActionType.PLAY_MEDIA -> {
                     Log.w(TAG, "Ignoring ${bound.type} click action ${bound.id}: it needs a transcript")
                     WebhookLog.info(

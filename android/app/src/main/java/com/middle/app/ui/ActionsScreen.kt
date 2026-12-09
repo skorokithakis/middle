@@ -259,7 +259,7 @@ fun ActionsScreen(
                             expanded = showAddMenu,
                             onDismissRequest = { showAddMenu = false },
                         ) {
-                            ActionType.entries.forEach { type ->
+                            ADD_ACTION_TYPES.forEach { type ->
                                 DropdownMenuItem(
                                     text = { Text(actionTypeLabel(type)) },
                                     onClick = {
@@ -363,6 +363,15 @@ private fun hasCalendarPermissions(context: Context): Boolean =
         ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_CALENDAR) ==
         PackageManager.PERMISSION_GRANTED
 
+/**
+ * The types the add menu offers. VOICE_ASSISTANT is a click-only choice: a
+ * click carries no transcript, so a voice action for it would have nothing to
+ * match, and the owner wants the assistant opened by the button rather than by
+ * a spoken phrase.
+ */
+internal val ADD_ACTION_TYPES: List<ActionType> =
+    ActionType.entries.filterNot { it == ActionType.VOICE_ASSISTANT }
+
 @Composable
 private fun actionTypeLabel(type: ActionType): String = when (type) {
     ActionType.ALARM -> stringResource(R.string.actions_type_alarm)
@@ -373,6 +382,7 @@ private fun actionTypeLabel(type: ActionType): String = when (type) {
     ActionType.MEDIA_KEY -> stringResource(R.string.actions_type_media_key)
     ActionType.HANG_UP -> stringResource(R.string.actions_type_hang_up)
     ActionType.TAKE_PHOTO -> stringResource(R.string.actions_type_take_photo)
+    ActionType.VOICE_ASSISTANT -> stringResource(R.string.actions_type_voice_assistant)
 }
 
 /** Reads the name and number of the single row the contact picker returned. */
@@ -794,7 +804,16 @@ private fun ClickActionRow(
 }
 
 /** The choice a click slot's dropdown offers. NONE unbinds the click. */
-internal enum class ClickChoice { NONE, PLAY_PAUSE, NEXT, PREVIOUS, FAKE_CALL, WEBHOOK, TAKE_PHOTO }
+internal enum class ClickChoice {
+    NONE,
+    PLAY_PAUSE,
+    NEXT,
+    PREVIOUS,
+    FAKE_CALL,
+    WEBHOOK,
+    TAKE_PHOTO,
+    VOICE_ASSISTANT,
+}
 
 /**
  * True when [action] already stores [choice], so re-selecting it is a no-op.
@@ -812,6 +831,7 @@ private fun isCurrentClickChoice(action: Action?, choice: ClickChoice): Boolean 
     ClickChoice.FAKE_CALL -> action?.type == ActionType.FAKE_CALL
     ClickChoice.WEBHOOK -> action?.type == ActionType.WEBHOOK
     ClickChoice.TAKE_PHOTO -> action?.type == ActionType.TAKE_PHOTO
+    ClickChoice.VOICE_ASSISTANT -> action?.type == ActionType.VOICE_ASSISTANT
 }
 
 /**
@@ -837,6 +857,7 @@ internal fun actionForClickChoice(
         ClickChoice.FAKE_CALL -> clickAction(ActionType.FAKE_CALL, message = fakeCallMessage)
         ClickChoice.WEBHOOK -> clickAction(ActionType.WEBHOOK)
         ClickChoice.TAKE_PHOTO -> clickAction(ActionType.TAKE_PHOTO)
+        ClickChoice.VOICE_ASSISTANT -> clickAction(ActionType.VOICE_ASSISTANT)
     }
 }
 
@@ -850,9 +871,9 @@ private fun clickAction(
     type = type,
     pattern = "",
     stop = false,
-    // A click slot is a FAKE_CALL, a TAKE_PHOTO or a WEBHOOK; the default body
-    // keeps a new webhook usable immediately. A MEDIA_KEY slot never reads the
-    // template.
+    // A click slot is a FAKE_CALL, a TAKE_PHOTO, a VOICE_ASSISTANT or a
+    // WEBHOOK; the default body keeps a new webhook usable immediately. A
+    // MEDIA_KEY slot never reads the template.
     webhookBodyTemplate = if (type == ActionType.MEDIA_KEY) {
         ""
     } else {
@@ -879,6 +900,7 @@ private fun clickChoiceLabel(choice: ClickChoice): String = when (choice) {
     ClickChoice.FAKE_CALL -> actionTypeLabel(ActionType.FAKE_CALL)
     ClickChoice.WEBHOOK -> actionTypeLabel(ActionType.WEBHOOK)
     ClickChoice.TAKE_PHOTO -> actionTypeLabel(ActionType.TAKE_PHOTO)
+    ClickChoice.VOICE_ASSISTANT -> actionTypeLabel(ActionType.VOICE_ASSISTANT)
 }
 
 /** The label of one hang-up override option; 0 is off. */

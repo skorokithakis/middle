@@ -34,6 +34,7 @@
     <string name="actions_type_media_key">Media key</string>
     <string name="actions_type_hang_up">Hang up</string>
     <string name="actions_type_take_photo">Take photo</string>
+    <string name="actions_type_voice_assistant">Voice assistant</string>
     <string name="actions_media_key_label">Media key</string>
     <string name="actions_media_key_play_pause">Play/pause</string>
     <string name="actions_media_key_next">Next track</string>
@@ -95,6 +96,8 @@
     <string name="take_photo_tap_notification_text">Tap to take a photo</string>
     <string name="take_photo_saved_notification_text">Photo saved to Pictures/Middle</string>
     <string name="take_photo_failed_notification_text">Could not take photo</string>
+    <string name="voice_assistant_tap_notification_text">Tap to open the voice assistant</string>
+    <string name="voice_assistant_failed_notification_text">Could not open the voice assistant</string>
     <string name="calendar_default_title">Middle reminder</string>
     <string name="calendar_added_notification_text">Reminder added: %1$s, %2$s</string>
     <string name="calendar_added_all_day_notification_text">Reminder added: %1$s, %2$s all day</string>

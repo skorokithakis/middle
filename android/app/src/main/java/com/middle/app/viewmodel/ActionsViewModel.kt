@@ -67,6 +67,10 @@ class ActionsViewModel(application: Application) : AndroidViewModel(application)
                 ActionType.MEDIA_KEY -> Action.DEFAULT_MEDIA_KEY_PATTERN
                 ActionType.HANG_UP -> Action.DEFAULT_HANG_UP_PATTERN
                 ActionType.TAKE_PHOTO -> Action.DEFAULT_TAKE_PHOTO_PATTERN
+                // A click-only type with no transcript to match and no entry in
+                // the add menu; fail loudly rather than persist an inert action.
+                ActionType.VOICE_ASSISTANT ->
+                    error("VOICE_ASSISTANT is click-only and has no transcript pattern")
             },
             // A webhook is the catch-all at the end of the chain; the other
             // types normally stop it.
