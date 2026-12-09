@@ -139,6 +139,9 @@
   reproducible across machines and no per-machine debug key is generated.
 - When working on the Android app, try to install it when done, with
  `./gradlew installDebug`.
+- Before pushing any change upstream, build the debug APK (`./gradlew assembleDebug`
+  from `android/`) and copy `android/app/build/outputs/apk/debug/app-debug.apk` to
+  `/mnt/htdocs/middle.apk`, replacing the existing file.
 - Dependencies: Silero VAD (`com.github.gkonovalov.android-vad:silero`) is only
   published on JitPack, so `settings.gradle.kts` adds the `https://jitpack.io` repo.
 - TAKE_PHOTO uses CameraX (`androidx.camera:camera-core`, `camera-camera2`,
