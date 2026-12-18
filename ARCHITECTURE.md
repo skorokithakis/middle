@@ -521,7 +521,12 @@ vendor's `ButtonSequenceDebouncer`, which merges the ring's partial sequences
 over a 700 ms window into whole gestures; when a gesture completes,
 `parseRingButtonClickCount()` turns it into a click count. Only sequences made
 entirely of `short` presses count: a `long` token means a hold (or the first half
-of hold-to-record), and counts outside 1..3 are not clicks. The pendant reports a
+of hold-to-record), and counts outside 1..3 are not clicks. The longer partial
+sequence can arrive after the vendor's window, so the debouncer can emit "2
+clicks" and then "3 clicks" for one triple-click. To stop both actions running,
+the app runs 3 clicks at once but holds 1 or 2 clicks for 200 ms
+(`RING_CLICK_HOLD_MILLIS`); a higher click count that arrives in that time
+replaces the held one. The pendant reports a
 finished gesture by keeping the count in the `Click Count` characteristic until
 an authenticated read collects it (see Button gestures above).
 

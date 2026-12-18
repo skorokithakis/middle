@@ -17,8 +17,10 @@ import coredevices.haversine.KMPHaversineSatelliteManager
 import coredevices.haversine.SatelliteStatus
 import coredevices.haversine.TransferStatus
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import java.io.File
 import java.nio.ByteBuffer
@@ -82,14 +84,46 @@ class IndexSyncLoop(
         // subscribed before scanning starts emitting statuses. It is cancelled
         // below when run() returns, including the backlog-skip path.
         val gestureJob = scope.launch {
-            buttonSequenceDebouncer.buttonGestures.collect { gesture ->
+            var heldClickCount: Int? = null
+            var previousGestureNanos: Long? = null
+
+            // collectLatest cancels and joins the previous block before running
+            // the next one, so the held state is only touched sequentially and a
+            // held click's delay is cancelled when a new gesture arrives.
+            buttonSequenceDebouncer.buttonGestures.collectLatest { gesture ->
+                val nowNanos = System.nanoTime()
+                val sincePreviousMillis =
+                    previousGestureNanos?.let { (nowNanos - it) / 1_000_000 }
+                previousGestureNanos = nowNanos
                 Log.d(TAG, "Ring button sequence: \"${gesture.sequence}\"")
                 val clickCount = parseRingButtonClickCount(gesture.sequence)
                 WebhookLog.info(
                     "Ring button: \"${gesture.sequence}\" -> " +
-                        (clickCount?.let { "$it clicks" } ?: "not a click"),
+                        (clickCount?.let { "$it clicks" } ?: "not a click") +
+                        (sincePreviousMillis?.let { " (${it} ms since previous)" } ?: " (first)"),
                 )
-                clickCount?.let(onClicks)
+
+                val held = heldClickCount
+                heldClickCount = null
+                if (held != null && (clickCount == null || clickCount <= held)) {
+                    onClicks(held)
+                }
+                when (clickCount) {
+                    null -> Unit
+                    MAX_RING_CLICKS -> onClicks(clickCount)
+                    else -> {
+                        // The library's debouncer only waits its fixed 700 ms
+                        // window before emitting a partial ring gesture, but the
+                        // ring sends one gesture's presses as cumulative prefixes
+                        // and the longer prefix can arrive later than that. Hold a
+                        // short click briefly so a following longer prefix can
+                        // supersede it instead of firing both actions.
+                        heldClickCount = clickCount
+                        delay(RING_CLICK_HOLD_MILLIS)
+                        heldClickCount = null
+                        onClicks(clickCount)
+                    }
+                }
             }
         }
         try {
@@ -316,6 +350,12 @@ class IndexSyncLoop(
         // The ring emits spurious collections that are far too short to contain
         // speech. One second matches what the official app treats as the floor.
         private const val MINIMUM_AUDIO_DURATION_SECONDS = 1.0
+
+        private const val MAX_RING_CLICKS = 3
+        // The owner's first guess, not a measured value. If a triple-click still
+        // runs the double action too, the "ms since previous" in the ring button
+        // log shows how late the longer sequence arrived; raise this to cover it.
+        private const val RING_CLICK_HOLD_MILLIS = 200L
     }
 }
 
