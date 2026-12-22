@@ -288,6 +288,19 @@ class Settings(context: Context) {
         get() = prefs.getBoolean(KEY_RING_BACKLOG_DECIDED, false)
         set(value) = prefs.edit().putBoolean(KEY_RING_BACKLOG_DECIDED, value).apply()
 
+    /**
+     * Forgets the ring's position after it was paired again, when its store was
+     * just cleared and everything on it is new. Both values go in one write, so
+     * a process death cannot leave the index cleared without the decision and
+     * make the next session skip those recordings as a backlog.
+     */
+    fun resetRingIndexForRepair() {
+        prefs.edit()
+            .remove(KEY_LAST_SUCCESSFUL_COLLECTION_INDEX)
+            .putBoolean(KEY_RING_BACKLOG_DECIDED, true)
+            .apply()
+    }
+
     val isPaired: Boolean
         get() = pairedDeviceAddress.isNotEmpty() && pairingToken.isNotEmpty()
 

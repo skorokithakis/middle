@@ -464,6 +464,23 @@ vendor sessions do not run at once across a switch. If a vendor session does not
 stop within the timeout, a warning is logged and the loop carries on, so a stuck
 vendor can still overlap its replacement, as before.
 
+An SOS reset clears the ring's collection store and always requires a new
+pairing. `SyncForegroundService` listens for
+`BluetoothDevice.ACTION_BOND_STATE_CHANGED` for its whole lifetime, with the
+exported flag because on API 33 and above the Bluetooth process's broadcast is
+otherwise suppressed, and uses the API 33 device getter with the older one
+below. When the selected ring becomes bonded, it clears
+`lastSuccessfulCollectionIndex` immediately — also when the current device type
+does not use the ring — and, if the ring is in use, restarts the ring loop. The
+fresh loop repeats the reset once the old session has stopped, so that session
+cannot commit an index over it. A re-pair sets `ringBacklogDecided` in the same
+write as the reset, because the ring's store was just cleared and everything on
+it is new; an address change still skips the
+backlog. If both are pending, the latest change decides: changing to another
+ring skips its backlog, while re-pairing the selected ring imports its cleared
+store. A `BOND_BONDED` broadcast whose previous state was already bonded is
+ignored.
+
 Each loop restarts itself after a failed or finished session, and the service
 cancels the loop when its wanted state goes away, so no app restart is needed.
 The ring loop waits 30 seconds between attempts: each restart is a scan start by

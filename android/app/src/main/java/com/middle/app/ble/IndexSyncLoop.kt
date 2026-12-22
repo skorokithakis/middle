@@ -195,41 +195,33 @@ class IndexSyncLoop(
     }
 
     /**
-     * Skips a backlog the user did not ask for, in two cases that both end up
-     * committing the last index in the offered range:
+     * Skips a first-sync backlog the user did not ask for. The first sync from
+     * a ring has no stored index, so the vendor would pull its entire backlog.
+     * Committing the last index leaves the next session starting beyond the
+     * range, exactly the state a completed sync leaves. That skip-or-import
+     * decision is recorded durably, so a first transfer that fails before
+     * committing cannot turn the next range into a skipped backlog.
      *
-     * - The first sync from a ring has no stored index, so the vendor would pull
-     *   its entire backlog. Committing the last index leaves the next session
-     *   starting beyond the range, exactly the state a completed sync leaves.
-     *   That skip-or-import decision is recorded durably, so a first transfer
-     *   that fails before committing cannot turn the next range into a skipped
-     *   backlog.
-     * - The ring's collection store was cleared (pairing, SOS reset, factory
-     *   reset), so its indices restart at 0 while the stored index stays high.
-     *   The vendor then computes a start past everything it has and transfers
-     *   nothing forever; committing the range's last index repairs it.
+     * A cleared ring store also restarts its indices at 0 while the stored
+     * index stays high, but the vendor returns from
+     * firstCollectionToTransferInRange without emitting TransferStarted when
+     * the stored index is above the range, so there is no range to repair
+     * here. SyncForegroundService resets the index when the re-pair that
+     * follows the reset is broadcast.
      */
     private fun handleTransferStarted(transferStatus: TransferStatus.TransferStarted) {
-        val range = transferStatus.willTransferRange
-        val stored = settings.lastSuccessfulCollectionIndex
+        if (settings.lastSuccessfulCollectionIndex != null) return
 
-        if (stored != null) {
-            // A stored index above the range means the ring moved backwards,
-            // which only happens when its store was cleared. Repairing is safe
-            // for any range size, including a single collection, or a cleared
-            // ring would stay unrepaired and sync would stay dead.
-            if (stored <= range.last) return
-        } else {
-            // No stored index means the ring has never been synced, but that is
-            // also true after a first transfer failed before committing one.
-            // The decision is therefore recorded durably before the outcome is
-            // known, so a failed import cannot make the next range look like a
-            // fresh backlog and get skipped as one. Only a range with more than
-            // one collection is a backlog; a lone one is a real recording.
-            val decided = settings.ringBacklogDecided
-            settings.ringBacklogDecided = true
-            if (decided || range.last <= range.first) return
-        }
+        // No stored index means the ring has never been synced, but that is
+        // also true after a first transfer failed before committing one.
+        // The decision is therefore recorded durably before the outcome is
+        // known, so a failed import cannot make the next range look like a
+        // fresh backlog and get skipped as one. Only a range with more than
+        // one collection is a backlog; a lone one is a real recording.
+        val range = transferStatus.willTransferRange
+        val decided = settings.ringBacklogDecided
+        settings.ringBacklogDecided = true
+        if (decided || range.last <= range.first) return
 
         // Write durably only. The in-memory flow still reads the old value, but
         // the session ends below, so the next session is what must see the value.

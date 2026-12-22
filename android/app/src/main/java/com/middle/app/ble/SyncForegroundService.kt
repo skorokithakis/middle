@@ -3,17 +3,23 @@ package com.middle.app.ble
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.os.Build
 import android.os.IBinder
 import android.os.ParcelUuid
 import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.middle.app.MainActivity
 import com.middle.app.MiddleApplication
 import com.middle.app.R
@@ -78,6 +84,11 @@ class SyncForegroundService : Service() {
     // it, so the fresh session re-resets once the old one is torn down.
     private var pendingRingIndexReset = false
 
+    // Whether the pending reset comes from a re-pair of the selected ring,
+    // whose cleared store must be imported rather than skipped as a backlog.
+    // An address change keeps the skip.
+    private var pendingRingBacklogDecided = false
+
     private lateinit var repository: RecordingsRepository
     private lateinit var settings: Settings
     private lateinit var pipelineQueue: PipelineQueue
@@ -106,10 +117,64 @@ class SyncForegroundService : Service() {
                 // itself does not change.
                 if (Settings.usesRing(settings.deviceType)) {
                     restartRingLoop()
+                } else {
+                    // Clear a pending re-pair's import decision: this is a
+                    // different ring, whose existing backlog must keep being
+                    // skipped if the ring loop starts later.
+                    pendingRingIndexReset = true
+                    pendingRingBacklogDecided = false
                 }
             }
         }
     }
+
+    // An SOS reset clears the ring's collection store and always needs a new
+    // pairing, so the ring numbers its collections from 0 while the stored
+    // index stays high. Resetting on the bond broadcast is what lets the next
+    // session ask for those collections at all.
+    private val bondStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != BluetoothDevice.ACTION_BOND_STATE_CHANGED) return
+            val state = intent.getIntExtra(
+                BluetoothDevice.EXTRA_BOND_STATE,
+                BluetoothDevice.BOND_NONE,
+            )
+            if (state != BluetoothDevice.BOND_BONDED) return
+            // The same bonded state can be broadcast more than once; reacting
+            // to a repeat would reset a session that may already be importing.
+            val previousState = intent.getIntExtra(
+                BluetoothDevice.EXTRA_PREVIOUS_BOND_STATE,
+                BluetoothDevice.BOND_NONE,
+            )
+            if (previousState == BluetoothDevice.BOND_BONDED) return
+            val device = bondedDevice(intent) ?: return
+            val selectedAddress = settings.ringDeviceAddress
+            if (selectedAddress.isEmpty() ||
+                !device.address.equals(selectedAddress, ignoreCase = true)
+            ) {
+                return
+            }
+            // Clear the index immediately as well as in the fresh session, so
+            // the reset is not lost if the service dies before the restarted
+            // loop starts, and it also applies when the device type does not
+            // use the ring.
+            settings.resetRingIndexForRepair()
+            if (Settings.usesRing(settings.deviceType)) {
+                restartRingLoop(importBacklog = true)
+            } else {
+                pendingRingIndexReset = true
+                pendingRingBacklogDecided = true
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun bondedDevice(intent: Intent): BluetoothDevice? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+        } else {
+            intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+        }
 
     override fun onCreate() {
         super.onCreate()
@@ -128,6 +193,16 @@ class SyncForegroundService : Service() {
         )
         startForegroundNotification(getString(R.string.sync_notification_idle))
         settings.addSessionChangeListener(sessionChangeListener)
+        // The broadcast comes from the Bluetooth process, so NOT_EXPORTED
+        // suppresses it on API 33 and above; EXPORTED delivers it there and
+        // works on older releases through ContextCompat. The action is a
+        // protected system broadcast, so no other app can forge it.
+        ContextCompat.registerReceiver(
+            this,
+            bondStateReceiver,
+            IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED),
+            ContextCompat.RECEIVER_EXPORTED,
+        )
         applyDeviceType(settings.deviceType)
     }
 
@@ -138,6 +213,7 @@ class SyncForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        unregisterReceiver(bondStateReceiver)
         settings.removeSessionChangeListener(sessionChangeListener)
         stopPendantLoop()
         stopRingLoop()
@@ -215,15 +291,16 @@ class SyncForegroundService : Service() {
     }
 
     /**
-     * Replaces the running ring loop, which is what a ring address change
-     * needs: the session caches the old ring's address and index.
+     * Replaces the running ring loop, which is what a ring address change or
+     * re-pair needs: the session caches the old ring's address and index.
      */
-    private fun restartRingLoop() {
+    private fun restartRingLoop(importBacklog: Boolean = false) {
         // The address setter reset the index, but a completion from the old
         // session can commit over the reset before it stops. The fresh session
         // re-resets once the old one has been joined, so it cannot be
         // overwritten by it.
         pendingRingIndexReset = true
+        pendingRingBacklogDecided = importBacklog
         ringLoopJob?.cancel()
         launchRingLoop()
     }
@@ -319,7 +396,13 @@ class SyncForegroundService : Service() {
                 // The previous session has been joined by the time this loop
                 // starts, so resetting now cannot be overwritten by it.
                 pendingRingIndexReset = false
-                settings.lastSuccessfulCollectionIndex = null
+                val importBacklog = pendingRingBacklogDecided
+                pendingRingBacklogDecided = false
+                if (importBacklog) {
+                    settings.resetRingIndexForRepair()
+                } else {
+                    settings.lastSuccessfulCollectionIndex = null
+                }
             }
             try {
                 val indexSyncLoop = IndexSyncLoop(
